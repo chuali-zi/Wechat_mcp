@@ -1,12 +1,18 @@
 name: Portable MCP
 on:
   workflow_dispatch:
+  push:
+    branches: [codex/wechat-mcp-v2]
+    paths:
+      - package.json
+      - .github/workflows/portable.yml
   pull_request:
     branches: [main]
 permissions:
   contents: read
 jobs:
   native:
+    if: github.event_name != 'push' || github.event.repository.private == false
     strategy:
       fail-fast: false
       matrix:
@@ -36,3 +42,4 @@ jobs:
             wechat-mcp-*.zip
             wechat-mcp-*.tar.gz
           if-no-files-found: error
+          retention-days: 14
