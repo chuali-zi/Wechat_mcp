@@ -11,7 +11,14 @@ function within(root: string, file: string) {
 }
 /** Pin each directory below the explicitly configured export root. Reject links before creating children. */
 export function exportDirectory(catalog: Catalog, configuredRoot: string, requested: string = configuredRoot, create = true) {
-  if (!isAbsolute(requested) || !within(configuredRoot, resolve(requested))) invalid()
+  if (!isAbsolute(requested)) invalid()
+  const input = resolve(requested)
+  let rootSpelling = resolve(configuredRoot)
+  if (!within(rootSpelling, input)) {
+    // Returned paths use the real root, e.g. a Windows 8.3 temp path expanded to its long name.
+    try { rootSpelling = realpathSync.native(rootSpelling) } catch { invalid() }
+    if (!within(rootSpelling, input)) invalid()
+  }
   catalog.assertOutsideSources(configuredRoot)
   const walk = (dir: string, recursive: boolean) => {
     if (create) {
@@ -22,10 +29,10 @@ export function exportDirectory(catalog: Catalog, configuredRoot: string, reques
     return realpathSync.native(dir)
   }
   let base = walk(configuredRoot, true)
-  for (const part of relative(configuredRoot, resolve(requested)).split(sep).filter(Boolean)) {
+  for (const part of relative(rootSpelling, input).split(sep).filter(Boolean)) {
     const next = join(base, part)
     base = walk(next, false)
-    if (base !== next) invalid()
+    if (relative(next, base) !== '') invalid()
   }
   return base
 }

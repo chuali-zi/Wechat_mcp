@@ -5,6 +5,11 @@ on:
     branches: [codex/wechat-mcp-v2]
     paths:
       - package.json
+      - package-lock.json
+      - 'mcp/**'
+      - 'shared/**'
+      - 'scripts/**'
+      - 'tests/**'
       - .github/workflows/portable.yml
   pull_request:
     branches: [main]

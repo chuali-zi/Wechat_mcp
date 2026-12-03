@@ -93,9 +93,14 @@ function transaction<T>(db: DatabaseSync, body: () => T): T {
 function directory(path: string, privateLeaf = false): void {
   const parent = dirname(path)
   if (parent !== path) directory(parent)
-  try { mkdirSync(path, { mode: 0o700 }) }
-  catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error }
-  const st = lstatSync(path)
+  let st = lstatSync(path, { throwIfNoEntry: false })
+  if (!st) {
+    // A drive root must already exist. Windows rejects mkdir on an existing root with EPERM.
+    if (parent === path) forbidden()
+    try { mkdirSync(path, { mode: 0o700 }) }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error }
+    st = lstatSync(path)
+  }
   if (!st.isDirectory() || st.isSymbolicLink()) forbidden()
   if (privateLeaf && process.platform !== 'win32' && ((st.mode & 0o077) !== 0 || (process.getuid && st.uid !== process.getuid()))) forbidden()
 }

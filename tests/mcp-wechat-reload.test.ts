@@ -46,7 +46,6 @@ class CountingCatalog extends Catalog {
 
 test('hot refresh scans changed shard names, retains unchanged indexes, and resolves new hashes across shard boundaries', t => {
   const dir = mkdtempSync(join(tmpdir(), 'wechat-reload-names-'))
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
   const manifest = join(dir, 'prepared.json')
   const save = (a: string) => writeFileSync(manifest, JSON.stringify({ version: 1, sources: [
     { id: 'a', path: a, platform: 'wechat' }, { id: 'b', path: 'b.db', platform: 'wechat' },
@@ -57,7 +56,11 @@ test('hot refresh scans changed shard names, retains unchanged indexes, and reso
   shard(join(dir, 'a3.db'), ['alpha'], ['alpha', 'unidentified', 'new-in-a'])
   save('a.db')
   const catalog = new CountingCatalog(manifest), reader = new WechatReader(catalog, 'owner')
-  t.after(() => { reader.close(); catalog.close() })
+  t.after(() => {
+    reader.close()
+    catalog.close()
+    rmSync(dir, { recursive: true, force: true })
+  })
   const options = { includeObserved: true, observedOnly: true }
   const initial = reader.snapshot()
   const beforeInner = catalog.revisionChecks

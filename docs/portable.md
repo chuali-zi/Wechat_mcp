@@ -43,6 +43,6 @@ npm run package:portable -- --out release/portable
 node scripts/smoke-portable.mjs release/portable
 ```
 
-打包器按 SHA-256 核对固定版本的官方 Node 归档，从中提取运行时与完整许可证，并按 lockfile 和目标平台安装生产依赖。已下载的同版本归档可以通过 `--node-archive FILE` 指定；npm 仍需要可用的包缓存或注册表。校验值对应 [Node.js 24.23.0 官方 SHA-256 清单](https://nodejs.org/dist/v24.23.0/SHASUMS256.txt)。输出目录须为新路径。发布时将整个目录打包。仓库的 Portable MCP 工作流在针对 main 的 PR 或手动触发时构建、测试、打包并上传压缩件。
+打包器按 SHA-256 核对固定版本的官方 Node 归档，从中提取运行时与完整许可证，并按 lockfile 和目标平台安装生产依赖。已下载的同版本归档可以通过 `--node-archive FILE` 指定；npm 仍需要可用的包缓存或注册表。校验值对应 [Node.js 24.23.0 官方 SHA-256 清单](https://nodejs.org/dist/v24.23.0/SHASUMS256.txt)。输出目录须为新路径。发布时将整个目录打包。公开 v2 分支的运行时代码、测试或发行配置更新后，Portable MCP 工作流会在 Windows x64 和 Linux x64 分别构建、测试、打包。也支持针对 main 的 PR 和手动触发。登录 GitHub 后，在成功运行页面的 Artifacts 区选择 Windows 或 Linux 的包，下载后解开 ZIP 外层，再解开其中的便携包。构建产物保留 14 天。[v2 分支发行记录](https://github.com/chuali-zi/Wechat_mcp/actions/workflows/portable.yml?query=branch%3Acodex%2Fwechat-mcp-v2)
 
 烟测在临时目录生成合成库，将子进程的 PATH 指向空目录，从便携入口生成客户端注册配置并通过真实 MCP stdio 查询表结构。在同一连接内更新清单，验证新增源可读以及移除后的权限撤销。随后通过分发的 MCP 查找会话、列出图片和文件、读取 JPEG 预览，并逐字节校验导出文件。烟测也验证包内 HEIC 和 sharp 组件可以加载。Windows 与 Linux 的 CI 作业分别执行同一烟测。

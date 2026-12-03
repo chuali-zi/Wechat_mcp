@@ -171,14 +171,23 @@ test('a temporary sharing error recovers on the next request without an extra sa
   const { catalog, manifest, save } = fixture(t)
   const fs = (await import('node:fs')).default
   const open = fs.openSync
+  // The catalog opens the canonical path. Windows TEMP may use a short name.
+  const pinnedManifest = fs.realpathSync.native(manifest)
+  let sharingFailures = 0
   save(wx)
   const mock = t.mock.method(fs, 'openSync', (...args: Parameters<typeof open>) => {
-    if (args[0] === manifest) throw Object.assign(new Error('synthetic sharing failure'), { code: 'EBUSY' })
+    if (args[0] === pinnedManifest) {
+      sharingFailures++
+      throw Object.assign(new Error('synthetic sharing failure'), { code: 'EBUSY' })
+    }
     return open(...args)
   })
   assert.equal(catalog.refreshManifest().state, 'blocked')
+  assert.equal(sharingFailures, 1)
+  assert.deepEqual(catalog.list(), [])
   mock.mock.restore()
   assert.equal(catalog.probeManifest(), true)
   assert.equal(catalog.refreshManifest().state, 'ready')
+  assert.deepEqual(catalog.list().map(source => source.id), ['wx'])
   assert.equal(catalog.probeManifest(), false)
 })

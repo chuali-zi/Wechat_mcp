@@ -5,9 +5,27 @@ import { createHash } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
 import { linkSync, writeFileSync, statSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, unlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, parse } from 'node:path'
 import { Catalog } from '../mcp/prepared/catalog'
-import { WriteTools } from '../mcp/prepared/writes'
+import { ensurePrivateDirectory, WriteTools } from '../mcp/prepared/writes'
+
+test('private directory creation validates existing ancestors without trying to create the volume root', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'existing-volume-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const fs = (await import('node:fs')).default
+  const mkdir = fs.mkdirSync
+  const volume = parse(root).root
+  const calls: string[] = []
+  t.mock.method(fs, 'mkdirSync', (path: string, options: { mode: number }) => {
+    calls.push(path)
+    if (path === volume) throw Object.assign(new Error('cannot create a volume root'), { code: 'EPERM' })
+    return mkdir(path, options)
+  })
+  const leaf = join(root, 'private')
+  ensurePrivateDirectory(leaf)
+  ensurePrivateDirectory(leaf)
+  assert.deepEqual(calls, [leaf])
+})
 
 function fixture(t: { after: (callback: () => void) => void }) {
   const root = mkdtempSync(join(tmpdir(), 'mcp-writes-'))
