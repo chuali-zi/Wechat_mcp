@@ -61,6 +61,7 @@ export function createTools(runtime: McpRuntime): { call(name: string, args: unk
   attachCursorInvalidation(runtime)
   const definitions = new Map<string, (typeof TOOL_DEFINITIONS)[number]>(TOOL_DEFINITIONS.map(d => [d.name, d]))
   const conversations = new ConversationTools(runtime)
+  const unsubscribe = runtime.onInvalidate?.(() => conversations.clear())
   return {
     async call(name, args, signal, onProgress) {
       if (!definitions.has(name)) return result(failData(runtime, Object.assign(new Error('未知工具。'), { code: 'UNKNOWN_TOOL' })))
@@ -121,12 +122,12 @@ export function createTools(runtime: McpRuntime): { call(name: string, args: unk
       // version, and exports may already have written partial files.
       const canRetry = !args.cursor && ['get_status', 'get_group_members', 'find_chats', 'read_messages', 'search_messages', 'get_chat_overview', 'get_message_context', 'get_media', 'get_attachment', 'list_attachments', 'read_conversation', 'get_conversation_context'].includes(name)
       for (let attempt = 0; ; attempt++) {
-        try { return await execute() } catch (error: any) {
+        try { return await (runtime.withRead ? runtime.withRead(execute) : execute()) } catch (error: any) {
           if (attempt === 0 && canRetry && !signal?.aborted && ['BACKEND_EXITED', 'BACKEND_STOPPED', 'BACKEND_PROTOCOL_ERROR', 'NOT_CONNECTED', 'LIVE_READ_TIMEOUT', 'CURSOR_STALE'].includes(error?.code)) continue
           return result(failData(runtime, error))
         }
       }
     },
-    async close() { conversations.clear(); clearCursors(); await runtime.close() },
+    async close() { unsubscribe?.(); conversations.clear(); clearCursors(); await runtime.close() },
   }
 }

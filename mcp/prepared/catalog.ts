@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { lstatSync, readFileSync, realpathSync, statSync } from 'node:fs'
+import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readSync, realpathSync, type BigIntStats } from 'node:fs'
 import path from 'node:path'
 import { constants, DatabaseSync } from 'node:sqlite'
 import { pathToFileURL } from 'node:url'
@@ -65,10 +65,10 @@ function describe(row: unknown): Source {
   return Object.freeze(item)
 }
 
-interface Entry { info: Source; file: string; generation: number; db?: DatabaseSync; stamp?: string; schema?: Inventory }
+interface Entry { info: Source; file: string; grant: number; generation: number; db?: DatabaseSync; stamp?: string; schema?: Inventory }
 function closeEntry(entry: Entry) {
   if (entry.stamp !== undefined) entry.generation++
-  entry.db?.close()
+  if (entry.db?.isOpen) entry.db.close()
   entry.db = undefined
   entry.schema = undefined
   entry.stamp = undefined
@@ -111,33 +111,158 @@ function stamp(entry: Entry): string {
   for (const suffix of ['-wal', '-journal']) {
     if (lstatSync(file + suffix, { throwIfNoEntry: false })) throw new CatalogError('SOURCE_NOT_PREPARED', entry.info.id)
   }
-  return createHash('sha256').update([info.dev, info.ino, info.size, info.ctimeNs, info.mtimeNs].join(':')).digest('hex')
+  return createHash('sha256').update(fingerprint(info)).digest('hex')
+}
+
+export interface ManifestReloadStatus {
+  state: 'ready' | 'blocked' | 'unconfigured'
+  generation: number
+  added: number
+  updated: number
+  removed: number
+  error?: 'MANIFEST_INVALID'
+}
+
+const manifestLimit = 4 * 1024 * 1024
+const fileKey = (file: string) => process.platform === 'win32' ? file.toLowerCase() : file
+const fingerprint = (st: BigIntStats) => [st.dev, st.ino, st.size, st.ctimeNs, st.mtimeNs].join(':')
+
+function sameChatNames(left: Source['chat_names'] = {}, right: Source['chat_names'] = {}) {
+  const keys = Object.keys(left)
+  return keys.length === Object.keys(right).length && keys.every(key => left[key] === right[key])
+}
+
+// Read at most the pinned file size. Validate the descriptor and the named path on
+// both sides of publication so a rename or partial rewrite cannot mix grants.
+function readManifestFile(file: string, expected: string) {
+  const fd = openSync(file, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0))
+  try {
+    const st = fstatSync(fd, { bigint: true })
+    if (!st.isFile() || st.size > manifestLimit || fingerprint(st) !== expected) return invalid()
+    const bytes = Buffer.alloc(Number(st.size))
+    let offset = 0
+    while (offset < bytes.length) {
+      const count = readSync(fd, bytes, offset, bytes.length - offset, null)
+      if (!count) return invalid()
+      offset += count
+    }
+    if (fingerprint(fstatSync(fd, { bigint: true })) !== expected) return invalid()
+    return JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/, '')) as unknown
+  } finally { closeSync(fd) }
 }
 
 export class Catalog {
-  private readonly entries = new Map<string, Entry>()
+  private entries = new Map<string, Entry>()
   private readonly manifest?: string
+  private readonly manifestInput?: string
+  private manifestStamp?: string | null
+  private pinnedFiles = new Map<string, string>()
+  private platformGeneration = { wechat: 0, qq: 0 }
+  private lastReload: ManifestReloadStatus = { state: 'unconfigured', generation: 0, added: 0, updated: 0, removed: 0 }
 
-  constructor(manifestPath?: string) {
+  constructor(manifestPath?: string, options: { recoverInvalid?: boolean } = {}) {
     if (manifestPath === undefined) return
     try {
       if (!localPath(manifestPath)) return invalid()
-      this.manifest = canonical(path.resolve(manifestPath))
+      this.manifestInput = path.resolve(manifestPath)
+      this.manifest = canonical(this.manifestInput)
       if (!localPath(this.manifest)) return invalid()
-      const info = statSync(this.manifest)
-      if (!info.isFile() || info.size > 4 * 1024 * 1024) return invalid()
-      const manifest: unknown = JSON.parse(readFileSync(this.manifest, 'utf8').replace(/^\uFEFF/, ''))
+    } catch { throw new CatalogError('MANIFEST_INVALID') }
+    const initial = this.refreshManifest()
+    if (initial.state === 'blocked' && !options.recoverInvalid) return invalid()
+  }
+
+  manifestGeneration(platform: Platform): number { return this.platformGeneration[platform] }
+
+  manifestStatus(): ManifestReloadStatus { return { ...this.lastReload } }
+
+  private currentManifestStamp(): string | null {
+    if (!this.manifest || !this.manifestInput) return null
+    try {
+      if (fileKey(realpathSync.native(this.manifestInput)) !== fileKey(this.manifest)) return null
+      const info = lstatSync(this.manifest, { bigint: true, throwIfNoEntry: false })
+      return info?.isFile() && info.size <= manifestLimit ? fingerprint(info) : null
+    } catch { return null }
+  }
+
+  probeManifest(): boolean {
+    return !!this.manifest && this.currentManifestStamp() !== this.manifestStamp
+  }
+
+  refreshManifest(force = false): ManifestReloadStatus {
+    if (!this.manifest) return this.manifestStatus()
+    const nextStamp = this.currentManifestStamp()
+    const unchanged = () => ({ ...this.lastReload, added: 0, updated: 0, removed: 0 })
+    if (!force && this.manifestStamp === nextStamp) return unchanged()
+
+    try {
+      if (!nextStamp) return invalid()
+      const manifest = readManifestFile(this.manifest, nextStamp)
       if (!object(manifest) || manifest.version !== 1 || !Array.isArray(manifest.sources) || manifest.sources.length > 4096) return invalid()
-      const files = new Set<string>()
+      const parsed = new Map<string, Entry>()
+      const files = new Set<string>(), pins = new Map<string, string>()
+      const generation = this.lastReload.generation + 1
+      const changed = new Set<Platform>()
+      let added = 0, updated = 0, removed = 0
       for (const row of manifest.sources) {
         const info = describe(row)
-        const file = canonical(path.resolve(path.dirname(this.manifest), row.path))
-        const key = process.platform === 'win32' ? file.toLowerCase() : file
-        if (!localPath(file) || files.has(key) || !path.relative(this.manifest, file) || this.entries.has(info.id)) return invalid()
+        const declared = path.resolve(path.dirname(this.manifest), row.path)
+        const file = canonical(declared), key = fileKey(file)
+        if (!localPath(file) || files.has(key) || key === fileKey(this.manifest) || parsed.has(info.id)) return invalid()
+        const previousPin = this.pinnedFiles.get(fileKey(declared))
+        if (previousPin !== undefined && previousPin !== key) return invalid()
         files.add(key)
-        this.entries.set(info.id, { info, file, generation: 0 })
+        pins.set(fileKey(declared), key)
+        const old = this.entries.get(info.id)
+        const sameGrant = old && fileKey(old.file) === key && old.info.platform === info.platform &&
+          old.info.role === info.role && old.info.account === info.account
+        if (sameGrant && sameChatNames(old.info.chat_names, info.chat_names)) {
+          parsed.set(info.id, old)
+        } else {
+          if (old) {
+            updated++
+            changed.add(old.info.platform)
+          } else added++
+          changed.add(info.platform)
+          const replacement = sameGrant ? { ...old, info, grant: generation, schema: undefined } :
+            { info, file, grant: generation, generation: 0 }
+          parsed.set(info.id, replacement)
+        }
       }
-    } catch { throw new CatalogError('MANIFEST_INVALID') }
+      if (nextStamp !== this.currentManifestStamp()) return invalid()
+      for (const [id, old] of this.entries) {
+        const next = parsed.get(id)
+        if (old.db && old.db !== next?.db) closeEntry(old)
+        if (!next) { removed++; changed.add(old.info.platform) }
+      }
+      this.manifestStamp = nextStamp
+      this.pinnedFiles = pins
+      if (this.lastReload.state === 'ready' && !added && !updated && !removed) return unchanged()
+      // Preserve existing IDs' order. Reordering an unrelated platform must not
+      // change a reader's composite revision or its choice of default source.
+      const next = new Map<string, Entry>()
+      for (const id of this.entries.keys()) {
+        const entry = parsed.get(id)
+        if (entry) next.set(id, entry)
+      }
+      for (const [id, entry] of parsed) if (!next.has(id)) next.set(id, entry)
+      this.entries = next
+      if (this.lastReload.state === 'blocked') this.platformGeneration = { wechat: generation, qq: generation }
+      else for (const platform of changed) this.platformGeneration[platform] = generation
+      this.lastReload = { state: 'ready', generation, added, updated, removed }
+    } catch (error) {
+      const removed = this.entries.size
+      for (const entry of this.entries.values()) closeEntry(entry)
+      this.entries.clear()
+      // A transient sharing/permission error can clear without changing the
+      // manifest itself. Retry it on the next access; memoize invalid documents.
+      this.manifestStamp = error instanceof CatalogError || error instanceof SyntaxError ? nextStamp : undefined
+      if (this.lastReload.state === 'blocked') return unchanged()
+      const generation = this.lastReload.generation + 1
+      this.platformGeneration = { wechat: generation, qq: generation }
+      this.lastReload = { state: 'blocked', generation, added: 0, updated: 0, removed, error: 'MANIFEST_INVALID' }
+    }
+    return this.manifestStatus()
   }
 
   list(platform?: Platform): Source[] {
@@ -165,7 +290,7 @@ export class Catalog {
     const entry = this.checked(id)
     // A temporary disappearance or sidecar can close a handle even if the same
     // unchanged file is restored. Give downstream statement caches a new key.
-    return entry.stamp! + '.' + entry.generation
+    return entry.stamp! + '.' + entry.grant + '.' + entry.generation
   }
 
   open(id: string): DatabaseSync {
@@ -187,7 +312,7 @@ export class Catalog {
     const entry = this.checked(id)
     if (entry.schema) return entry.schema
     try {
-      const revision = entry.stamp! + '.' + entry.generation
+      const revision = entry.stamp! + '.' + entry.grant + '.' + entry.generation
       const schema = inspect(this.open(id), entry.info, revision)
       if (this.revision(id) !== revision) throw new CatalogError('SOURCE_NOT_PREPARED', id)
       return entry.schema = schema
@@ -235,7 +360,9 @@ export class Catalog {
   assertOutsideSources(dir: string): void {
     try {
       const root = canonical(path.resolve(dir))
-      const paths = [...Array.from(this.entries.values(), item => item.file), ...(this.manifest ? [this.manifest] : [])]
+      // Keep the last authorized paths reserved for output checks even when invalid
+      // configuration temporarily revokes every read grant.
+      const paths = [...this.pinnedFiles.values(), ...(this.manifest ? [this.manifest] : [])]
       for (const file of paths) {
         const relative = path.relative(root, file)
         if (relative === '' || !(relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative))) {

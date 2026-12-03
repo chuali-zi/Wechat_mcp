@@ -7,6 +7,7 @@ import { groupNicknames } from './group-nicknames'
 type Row = Record<string, any>
 type Table = { name: string; columns?: Set<string> }
 type Source = { id: string; revision: string; db: DatabaseSync; tables: Map<string, Table>; contacts: boolean; sessions: boolean; messages: boolean }
+type Snapshot = { sources: Source[]; unavailable: number; revision: string }
 type Shard = { source: Source; table: Table; mapping: Table }
 type Position = [number | string, number | string, number | string, string]
 type Cursor = { stream: Generator<Row>; size: number; revision: string; next?: Row; touched: number }
@@ -147,6 +148,11 @@ export class WechatReader {
   private cache = new Map<string, Source>()
   private cursors = new Map<number, Cursor>()
   private counter = 0
+  private staleThrough = 0
+  private current?: Snapshot
+  private tableDomain = new Set<string>()
+  private profileHashes = new WeakMap<Row, string>()
+  private shardNames = new WeakMap<Source, { hits: Map<string,string>; complete: boolean }>()
   private evidence = new Map<string, { firstAt: number; createdAt: number }>()
   private evidenceRevision = ''
   private contacts = new WeakMap<Source, Row[]>()
@@ -156,12 +162,14 @@ export class WechatReader {
 
   constructor(private readonly catalog: Catalog, private readonly accountId: string) {}
 
-  private load() {
+  snapshot(): Snapshot {
+    const active = new Set<string>()
     const sources: Source[] = []
     let unavailable = 0
     const revisions: string[][] = []
     for (const entry of this.catalog.list('wechat')) {
       if (entry.role === 'assets' || (entry.account && entry.account !== this.accountId)) continue
+      active.add(entry.id)
       try {
         const revision = this.catalog.revision(entry.id)
         let source = this.cache.get(entry.id)
@@ -178,10 +186,19 @@ export class WechatReader {
         revisions.push([entry.id, 'unavailable'])
       }
     }
-    return { sources, unavailable, revision: JSON.stringify(revisions) }
+    const revision = JSON.stringify(revisions)
+    if (this.current?.revision === revision) return this.current
+    for (const id of this.cache.keys()) if (!active.has(id)) this.cache.delete(id)
+    // Release old generators and buffered rows immediately when a grant or file changes.
+    this.staleThrough = this.counter
+    for (const key of this.cursors.keys()) this.drop(key)
+    this.discovery = undefined
+    this.evidence.clear()
+    return this.current = { sources, unavailable, revision }
   }
-  status() {
-    const { sources, unavailable } = this.load()
+  status(snapshot = this.snapshot()) {
+    if (this.current !== snapshot) throw failure('CURSOR_STALE', '来源版本已变化，请重新查询。')
+    const { sources, unavailable } = snapshot
     const messageShards = sources.filter(source => source.messages).length
     const hasContacts = sources.some(source => source.contacts)
     const hasSessions = sources.some(source => source.sessions)
@@ -269,6 +286,7 @@ export class WechatReader {
   }
   private page(key: number, revision: string) {
     const cursor = this.cursors.get(key)
+    if (!cursor && Number.isSafeInteger(key) && key > 0 && key <= this.staleThrough) throw failure('CURSOR_STALE', '来源版本已变化，请重新查询。')
     if (!cursor) throw failure('CURSOR_CLOSED', '消息分页已经结束或过期。')
     if (cursor.revision !== revision) { this.drop(key); throw failure('CURSOR_STALE', '来源版本已变化，请重新查询。') }
     const rows: Row[] = []
@@ -305,28 +323,65 @@ export class WechatReader {
     return results
   }
 
+  private sessionRows(source: Source) {
+    let rows = this.sessions.get(source)
+    if (!rows) {
+      rows = readRows(source, 'sessiontable', ['username', 'last_timestamp', 'sort_timestamp', 'first_timestamp', 'last_msg_type', 'unread_count'])
+      this.sessions.set(source, rows)
+    }
+    return rows
+  }
+
   private discover(sources: Source[], revision: string, observedOnly: boolean) {
     if (observedOnly && !sources.some(source => source.messages)) throw failure('FEATURE_UNAVAILABLE', '全局搜索需要已适配的消息分库。')
     if (this.discovery?.revision !== revision) {
       const profiles = new Map<string, Row>(this.readContacts(sources).map(row => [row.username, row]))
       const tables = new Set(sources.flatMap(source => [...source.tables.keys()].filter(name => msgPattern.test(name))))
-      const matched = new Map<string, Row>()
-      const infer = (user: string) => ({ username: user, local_type: user.endsWith('@chatroom') ? 2 : user.startsWith('gh_') ? 3 : 1 })
-      const match = (user: string) => {
-        if (tables.delete(msgName(user))) matched.set(user, profiles.get(user) || infer(user))
+      // A new hash may correspond to a name in any shard, including an unchanged one.
+      // Results of a full name scan remain reusable while the vocabulary is unchanged.
+      if (tables.size !== this.tableDomain.size || [...tables].some(table => !this.tableDomain.has(table))) {
+        this.tableDomain = new Set(tables)
+        this.shardNames = new WeakMap()
       }
+      const infer = (user: string) => ({ username: user, local_type: user.endsWith('@chatroom') ? 2 : user.startsWith('gh_') ? 3 : 1 })
+      const matched = new Map<string, Row>()
+      const match = (table: string, user: string) => {
+        if (tables.delete(table)) matched.set(user, profiles.get(user) || infer(user))
+      }
+      const matchProfile = (row: Row) => {
+        if (!tables.size) return
+        let hash = this.profileHashes.get(row)
+        if (!hash) { hash = msgName(row.username); this.profileHashes.set(row, hash) }
+        match(hash, row.username)
+      }
+      for (const row of profiles.values()) matchProfile(row)
       for (const source of sources.filter(s => s.sessions)) {
-        for (const { username } of source.db.prepare('SELECT username FROM SessionTable').iterate()) {
-          if (typeof username === 'string' && username && !profiles.has(username)) profiles.set(username, infer(username))
+        for (const row of this.sessionRows(source)) {
+          const user = row.username
+          if (typeof user === 'string' && user && !profiles.has(user)) {
+            profiles.set(user, infer(user))
+            matchProfile(row)
+          }
         }
       }
-      for (const user of profiles.keys()) { if (!tables.size) break; match(user) }
       for (const source of sources.filter(s => s.messages)) {
         if (!tables.size) break
+        const index = this.shardNames.get(source) || { hits: new Map<string,string>(), complete: false }
+        for (const [table,user] of index.hits) match(table,user)
+        if (!tables.size || index.complete) continue
+        let complete = true
         for (const { user_name } of source.db.prepare('SELECT user_name FROM Name2Id').iterate()) {
-          if (typeof user_name === 'string' && user_name) match(user_name)
-          if (!tables.size) break
+          if (typeof user_name !== 'string' || !user_name) continue
+          const table = msgName(user_name)
+          if (this.tableDomain.has(table)) {
+            index.hits.set(table,user_name)
+            match(table,user_name)
+          }
+          if (!tables.size) { complete = false; break }
         }
+        // Keep only hash-to-name matches for actual message tables, never every Name2Id row.
+        index.complete = complete
+        this.shardNames.set(source, index)
       }
       for (const [user, row] of matched) if (!profiles.has(user)) profiles.set(user, row)
       this.discovery = { revision, all: [...profiles.values()], observed: [...matched.values()], unidentified: tables.size }
@@ -404,16 +459,18 @@ export class WechatReader {
     return { success: true, entries, remaining: unique.size - Object.keys(entries).length }
   }
 
-  call(method: string, args: Row = {}): any {
-    try { return this.dispatch(method, args) } catch (error) {
+  call(method: string, args: Row = {}, snapshot?: Snapshot): any {
+    try { return this.dispatch(method, args, snapshot) } catch (error) {
       if (error instanceof Error && 'code' in error && !String(error.code).startsWith('ERR_')) throw error
       throw failure('SOURCE_INVALID', '微信 SQLite 数据或字段值无法读取。')
     }
   }
 
-  private dispatch(method: string, args: Row): any {
+  private dispatch(method: string, args: Row, snapshot?: Snapshot): any {
     if (method === 'closeMessageCursor') { this.drop(args.cursor); return { success: true } }
-    const { sources, revision } = this.load()
+    const state = snapshot ?? this.snapshot()
+    if (this.current !== state) throw failure('CURSOR_STALE', '来源版本已变化，请重新查询。')
+    const { sources, revision } = state
     if (method === 'fetchMessageBatch') return this.page(args.cursor, revision)
     if (!sources.length) throw failure('UNSUPPORTED_SCHEMA', '未提供可读取的微信 SQLite 结构。')
     switch (method) {
@@ -424,14 +481,7 @@ export class WechatReader {
       case 'getDisplayNames':
         return { success: true, map: Object.fromEntries(this.readContacts(sources, args.usernames || []).map(row => [row.username, row.remark || row.nick_name || row.username])) }
       case 'getSessions':
-        return { success: true, sessions: sources.filter(source => source.sessions).flatMap(source => {
-          let rows = this.sessions.get(source)
-          if (!rows) {
-            rows = readRows(source, 'sessiontable', ['username', 'last_timestamp', 'sort_timestamp', 'first_timestamp', 'last_msg_type', 'unread_count'])
-            this.sessions.set(source, rows)
-          }
-          return rows
-        }) }
+        return { success: true, sessions: sources.filter(source => source.sessions).flatMap(source => this.sessionRows(source)) }
       case 'getChatRooms': return { success: true, rows: this.roomRows(sources) }
       case 'getGroupMemberCapabilities': return { success: true, complete_group_members: sources.some(source => this.hasMembers(source)) }
       case 'getGroupMembers': return { success: true, members: this.members(sources, args.chatroomId), source: 'contact.chatroom_member' }
@@ -449,6 +499,9 @@ export class WechatReader {
   close() {
     for (const key of this.cursors.keys()) this.drop(key)
     this.cache.clear()
+    this.current = undefined
+    this.discovery = undefined
+    this.tableDomain.clear()
     this.evidence.clear()
   }
 }

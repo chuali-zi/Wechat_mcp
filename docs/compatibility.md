@@ -1,10 +1,10 @@
 # 2.0 能力迁移矩阵
 
-审计基线为 main 的 `15bfa98c113ec5dfd881420c350da4d90d48346d`。旧服务以 TS 注册 14 个微信、4 个 QQ 工具；Python 还提供了用于早期桌面集成的内部方法。2.0 保留这 18 个公开工具名称、微信与 QQ 的结果封装和版本 1 定位符编码，新增 4 个盘点/读取/统计工具和 7 个产品写工具。[基线 MCP](https://github.com/chuali-zi/Wechat_mcp/tree/15bfa98c113ec5dfd881420c350da4d90d48346d/mcp) · [基线数据层](https://github.com/chuali-zi/Wechat_mcp/tree/15bfa98c113ec5dfd881420c350da4d90d48346d/python)
+审计基线为 main 的 `15bfa98c113ec5dfd881420c350da4d90d48346d`。旧服务以 TS 注册 14 个微信、4 个 QQ 工具；Python 还提供了用于早期桌面集成的内部方法。2.0 保留这 18 个公开工具名称、微信与 QQ 的结果封装和版本 1 定位符编码，新增 4 个盘点/读取/统计工具和 7 个产品写工具。2.0.1 增加立即刷新数据源的工具，共 30 个。[基线 MCP](https://github.com/chuali-zi/Wechat_mcp/tree/15bfa98c113ec5dfd881420c350da4d90d48346d/mcp) · [基线数据层](https://github.com/chuali-zi/Wechat_mcp/tree/15bfa98c113ec5dfd881420c350da4d90d48346d/python)
 
 | 旧能力 | 2.0 路径 | 边界 |
 | --- | --- | --- |
-| 账号状态、配置、打开/关闭、快照版本 | 单文件清单、`get_status`、`qq_get_status`、`list_sources` | 按显式路径只读打开。跨库一致性取决于操作者如何准备文件；缺失或未知结构有单独状态。 |
+| 账号状态、配置、打开/关闭、快照版本 | 单文件清单、`get_status`、`qq_get_status`、`list_sources` | 按显式路径只读打开。2.0.1 可在同一 stdio 连接上切换已准备副本并重载清单。跨库一致性取决于操作者如何准备文件；缺失或未知结构有单独状态。 |
 | 联系人、群主、创建证据、成员和昵称 | `find_chats`、`get_group_members`；需要其他原始资料字段时用 `read_table_rows` | 仅基于本地结构、已存在的群成员表与可解析昵称。最早发言与群主身份不能单独证明建群时间或创建者。 |
 | 会话、消息流和定位、前后文、引用、全文字面搜索 | `read_messages`、`search_messages`、`get_message_context`；清洗显示和短引用走 conversation 系列 | 按源版本缓存，跨分库保留 64 位标识。相同源/账号标识有助于复用已有 ID；仅靠旧路径定位的本地 ID 和内存游标应重新生成。 |
 | 消息数、日期、类型、按会话/群/年聚合 | `get_chat_overview`、`get_chat_statistics`；原始列可另行分页核对 | 新统计需要显式会话和时间范围。超出资源预算要缩小范围重查。 |

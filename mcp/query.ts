@@ -13,7 +13,7 @@ export type Runtime = {
   timezone: string
   ensureConnected(signal?: AbortSignal): Promise<{ accountId: string; accountScope: string; dataDir: string; mode: 'live'|'snapshot'; capturedAt?: string|null; snapshotId?: string|null }>
   call(method: string, payload?: Record<string, unknown>, signal?: AbortSignal, timeoutMs?: number): Promise<any>
-  getFreshness(signal?: AbortSignal): Promise<Freshness>
+  getFreshness(signal?: AbortSignal, verify?: boolean): Promise<Freshness>
   getStatus(signal?: AbortSignal): Promise<any>
   warnings?(): Array<Record<string, unknown>>
   onInvalidate?(listener: () => void): () => void
@@ -328,7 +328,7 @@ function fitSearchHits(messages: any[], terms: string[], fields: string[], maxCh
 }
 function versionKey(f: Freshness) { return `${f.mode}:${f.connection_id || f.snapshot_id || ''}:${f.revision_end ?? ''}:${f.captured_at || ''}` }
 export async function verifiedFreshness(runtime: Runtime, start: Freshness, signal?: AbortSignal): Promise<Freshness> {
-  const end = await runtime.getFreshness(signal)
+  const end = await runtime.getFreshness(signal, true)
   if (versionKey(end) !== versionKey(start)) throw fail('CURSOR_STALE', '读取期间数据版本发生变化，请重读原范围。', false, '重读原范围并按稳定消息 ID 去重。')
   return { ...start, revision_end: end.revision_end }
 }

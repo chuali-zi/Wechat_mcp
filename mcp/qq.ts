@@ -18,16 +18,28 @@ export const QQ_TOOL_DEFINITIONS = TOOL_DEFINITIONS.filter(d => mirrors.includes
 type State = { tool: string; args: Record<string, any>; revision: string; touched: number; next?: string }
 export class QQTools {
   private cursors = new Map<string, State>()
+  private readonly retiredCursors = new Set<string>()
+  private cursorRevision?: string
   private shutdown = new AbortController()
   private reader: QQReader
-  constructor(catalog: Catalog, private timezone: string) { this.reader = new QQReader(catalog) }
-  close() { this.shutdown.abort(); this.cursors.clear(); this.reader.clear() }
+  constructor(private readonly catalog: Catalog, private timezone: string, private readonly syncManifest?: () => void) { this.reader = new QQReader(catalog) }
+  close() { this.shutdown.abort(); this.cursors.clear(); this.retiredCursors.clear(); this.reader.clear() }
+  private acceptRevision(revision: string) {
+    if (this.cursorRevision === revision) return
+    for (const token of this.cursors.keys()) this.retiredCursors.add(token)
+    this.cursors.clear()
+    while (this.retiredCursors.size > 256) this.retiredCursors.delete(this.retiredCursors.values().next().value!)
+    this.cursorRevision = revision
+  }
   async call(name: string, input: unknown, signal?: AbortSignal): Promise<CallToolResult> {
     const queriedAt = new Date().toISOString()
     const output: ToolData = { schema_version: '1', success: false, account: null, timezone: this.timezone, data: {}, coverage: null,
       freshness: { mode: 'unconnected', queried_at: queriedAt, connection_id: null, revision_start: null, revision_end: null,
         snapshot_id: null, captured_at: null, consistency: 'unknown' }, warnings: [], error: null }
     try {
+      this.syncManifest?.()
+      if (this.catalog.manifestStatus().state === 'blocked') fail('MANIFEST_INVALID')
+      const generation = this.catalog.manifestGeneration('qq')
       const tool = name.replace(/^qq_/, '')
       const definition = QQ_TOOL_DEFINITIONS.find(d => d.name === name)
       if (!definition) fail('UNKNOWN_TOOL')
@@ -39,6 +51,7 @@ export class QQTools {
       const now = Date.now()
       for (const [token, state] of this.cursors) if (now - state.touched > 600_000) this.cursors.delete(token)
       if (args.cursor) {
+        if (this.retiredCursors.has(args.cursor)) fail('CURSOR_STALE')
         const state = this.cursors.get(args.cursor)
         if (!state || state.tool !== tool) fail('CURSOR_INVALID')
         resumed = state
@@ -61,6 +74,10 @@ export class QQTools {
         }
       }
       const reply = await this.reader.run(tool, args, revision, signal ? AbortSignal.any([signal, this.shutdown.signal]) : this.shutdown.signal)
+      this.syncManifest?.()
+      if (this.catalog.manifestStatus().state === 'blocked') fail('MANIFEST_INVALID')
+      if (generation !== this.catalog.manifestGeneration('qq')) fail('CURSOR_STALE')
+      this.acceptRevision(reply.revision)
       output.success = true; output.account = { id: `qq:${reply.uin}`, self_id: /^[1-9][0-9]*$/.test(reply.uin) ? `qq:${reply.uin}:person:${reply.uin}` : null }
       output.freshness = { ...output.freshness, mode: 'snapshot', connection_id: reply.revision, snapshot_id: reply.revision, consistency: 'per_database' }
       output.warnings = [{ code: 'QQ_LOCAL_HISTORY_ONLY', message: 'Only locally stored history. Media, quotes and unknown protobuf elements are unresolved; no complete roster or cloud history.' }]

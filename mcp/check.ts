@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 
 /** Self-test the shipped stdio command. Only counts and error codes leave this client. */
 export async function checkServer(config: { command: string; args: string[] }) {
-  const client = new Client({ name: 'wechat-mcp-check', version: '2.0.0' })
+  const client = new Client({ name: 'wechat-mcp-check', version: '2.0.1' })
   const transport = new StdioClientTransport({ ...config, cwd: tmpdir(), stderr: 'pipe' })
   transport.stderr?.on('data', () => {})
   const checks = { transport_connected: false, tools_listed: false, data_readable: false }

@@ -1,6 +1,6 @@
 # 微信与 QQ MCP 便携发行
 
-便携目录包含 WeChat MCP 2.0、Node.js 24.23.0 x64、SQLite、HEIC 和 sharp 依赖，支持 Windows x64 和使用 glibc 的 Linux x64。将整个目录解压至本机；无需安装 Node、npm、Python 或 WeFlow。发行包中的 `LICENSE`、`runtime/LICENSE`、`licenses/`、`docs/licenses/` 和 `node_modules` 中的第三方许可应随包保留。项目源自 [hicccc77/WeFlow](https://github.com/hicccc77/WeFlow)。
+便携目录包含 WeChat MCP 2.0.1、Node.js 24.23.0 x64、SQLite、HEIC 和 sharp 依赖，支持 Windows x64 和使用 glibc 的 Linux x64。将整个目录解压至本机；无需安装 Node、npm、Python 或 WeFlow。发行包中的 `LICENSE`、`runtime/LICENSE`、`licenses/`、`docs/licenses/` 和 `node_modules` 中的第三方许可应随包保留。项目源自 [hicccc77/WeFlow](https://github.com/hicccc77/WeFlow)。
 
 ## 启动
 
@@ -45,4 +45,4 @@ node scripts/smoke-portable.mjs release/portable
 
 打包器按 SHA-256 核对固定版本的官方 Node 归档，从中提取运行时与完整许可证，并按 lockfile 和目标平台安装生产依赖。已下载的同版本归档可以通过 `--node-archive FILE` 指定；npm 仍需要可用的包缓存或注册表。校验值对应 [Node.js 24.23.0 官方 SHA-256 清单](https://nodejs.org/dist/v24.23.0/SHASUMS256.txt)。输出目录须为新路径。发布时将整个目录打包。仓库的 Portable MCP 工作流在针对 main 的 PR 或手动触发时构建、测试、打包并上传压缩件。
 
-烟测在临时目录生成合成库，清空子进程的可执行搜索路径，从便携入口生成客户端注册配置，经真实 MCP stdio 执行 schema 查询，并在包内加载 HEIC 与 sharp。Windows 与 Linux 应分别运行同一烟测。
+烟测在临时目录生成合成库，清空子进程的可执行搜索路径，从便携入口生成客户端注册配置并通过真实 MCP stdio 查询表结构。保持该连接，烟测写入一个新的完整 SQLite 文件，原子替换清单，验证新来源可读；再次替换清单移除该来源，验证读取权限随即撤销。烟测也验证包内 HEIC 和 sharp 组件可以加载。Windows 与 Linux 应分别运行同一烟测。

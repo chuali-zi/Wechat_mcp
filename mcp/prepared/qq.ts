@@ -11,9 +11,15 @@ type Chat = { id: string; name: string; kind: Kind; last_active: number; first_s
   member_count: number | null; owner_id: string | null; created_at: number | null; created_source: string | null;
   created_confidence: string | null; name_source: string }
 type Position = [number, Kind, string, string]
+type Descriptor = {kind: Kind; table: string; columns: Set<string>; rowid: boolean}
+type Activity = { kind: Kind; peer: string; first_seen: number; last_active: number; message_count: number }
+type PreparedFile = {
+  db: DatabaseSync; descriptors: Descriptor[]; metadataTables: string[]
+  activity?: { rows: Activity[]; unidentified: number }; details?: Map<string, ChatMeta>
+}
 type Snapshot = {
-  source: Source; account: string; descriptors: {kind: Kind; table: string; columns: Set<string>; rowid: boolean}[]
-  auxiliary: Source[]; omitted: number; listing?: {chats: Chat[]; unidentified: number}
+  source: Source; account: string; messages: PreparedFile; auxiliary: PreparedFile[]
+  omitted: number; listing?: {chats: Chat[]; unidentified: number}
 }
 const knownTables = [['private', 'c2c_msg_table'], ['group', 'group_msg_table']] as const
 const required = ['40001', '40030', '40033', '40050', '40013', '40800']
@@ -94,8 +100,8 @@ function peerColumn(columns: Set<string>, numeric: string, fallback: string) {
 function asText(columns: Set<string>, name: string) {
   return columns.has(name) ? `CAST("${name}" AS TEXT)` : 'NULL'
 }
-function messageUnion(snapshot: Snapshot, bodies: boolean) {
-  return snapshot.descriptors.map(({kind, table, columns, rowid}) => {
+function messageUnion(file: PreparedFile, bodies: boolean) {
+  return file.descriptors.map(({kind, table, columns, rowid}) => {
     const peer = peerColumn(columns, '40030', '40021')
     let select = `SELECT '${kind}' kind, ${peer} peer, "40050" timestamp`
     if (bodies) select += `, CAST("40001" AS TEXT) id, ${rowid ? 'CAST(rowid AS TEXT)' : "'0'"} tie,
@@ -106,63 +112,72 @@ function messageUnion(snapshot: Snapshot, bodies: boolean) {
   }).join(' UNION ALL ')
 }
 
-function metadata(catalog: Catalog, snapshot: Snapshot) {
+function metadata(file: PreparedFile) {
+  if (file.details) return file.details
   const result = new Map<string, ChatMeta>()
-  for (const source of snapshot.auxiliary) {
-    const db = catalog.open(source.id)
-    const available = tableMap(db)
-    for (const table of ['group_list', 'group_detail_info_ver1', 'profile_info_v6']) {
-      if (!available.has(table)) continue
-      const group = table !== 'profile_info_v6'
-      const columns = columnsFor(db, table)
-      const pick = (...names: string[]) => names.find(n => columns.has(n))
-      const key = group ? pick('60001', 'group_id', 'group_code') : pick('1002')
-      if (!key) continue
-      const names = (group ? ['60026', '60007'] : ['20009', '20002']).filter(c => columns.has(c))
-      const owner = group && pick('owner_id', 'owner_uin', 'group_owner')
-      const count = group && pick('member_count', 'member_num')
-      const created = group && pick('create_time', 'created_at')
-      const name = [...names.map(n => `nullif(CAST("${n}" AS TEXT),'')`), 'NULL']
-      const selectedName = names.length ? `coalesce(${name.join(', ')})` : 'NULL'
-      const select = `SELECT CAST("${key}" AS TEXT) peer, ${selectedName} name,
-        ${owner ? `CAST("${owner}" AS TEXT)` : 'NULL'} owner,
-        ${count ? `"${count}"` : 'NULL'} n, ${created ? `"${created}"` : 'NULL'} created FROM main."${table}"`
-      for (const row of db.prepare(select).iterate()) {
-        const id = `qq:${snapshot.account}:${group ? 'group' : 'private'}:${row.peer}`
-        const details = result.get(id) || {}
-        if (row.name) details.name = String(row.name)
-        if (row.owner) details.owner = String(row.owner)
-        if (typeof row.n === 'number' && row.n >= 0) details.member_count = row.n
-        if (typeof row.created === 'number' && row.created > 0 && row.created < 1e11) details.created_at = row.created
-        result.set(id, details)
-      }
+  for (const table of file.metadataTables) {
+    const group = table !== 'profile_info_v6'
+    const columns = columnsFor(file.db, table)
+    const pick = (...names: string[]) => names.find(n => columns.has(n))
+    const key = group ? pick('60001', 'group_id', 'group_code') : pick('1002')
+    if (!key) continue
+    const names = (group ? ['60026', '60007'] : ['20009', '20002']).filter(c => columns.has(c))
+    const owner = group && pick('owner_id', 'owner_uin', 'group_owner')
+    const count = group && pick('member_count', 'member_num')
+    const created = group && pick('create_time', 'created_at')
+    const name = [...names.map(n => `nullif(CAST("${n}" AS TEXT),'')`), 'NULL']
+    const selectedName = names.length ? `coalesce(${name.join(', ')})` : 'NULL'
+    const select = `SELECT CAST("${key}" AS TEXT) peer, ${selectedName} name,
+      ${owner ? `CAST("${owner}" AS TEXT)` : 'NULL'} owner,
+      ${count ? `"${count}"` : 'NULL'} n, ${created ? `"${created}"` : 'NULL'} created FROM main."${table}"`
+    for (const row of file.db.prepare(select).iterate()) {
+      const key = `${group ? 'group' : 'private'}:${row.peer}`
+      const details = result.get(key) || {}
+      if (row.name) details.name = String(row.name)
+      if (row.owner) details.owner = String(row.owner)
+      if (typeof row.n === 'number' && row.n >= 0) details.member_count = row.n
+      if (typeof row.created === 'number' && row.created > 0 && row.created < 1e11) details.created_at = row.created
+      result.set(key, details)
     }
   }
-  for (const [id, name] of Object.entries(snapshot.source.chat_names || {})) {
-    result.set(id, { ...result.get(id), name })
-  }
+  file.details = result
   return result
 }
 
-function findChats(catalog: Catalog, snapshot: Snapshot, args: Args) {
+function activity(file: PreparedFile) {
+  if (file.activity) return file.activity
+  const sql = `SELECT kind, peer, MAX(timestamp) last, MIN(timestamp) first, COUNT(*) n
+    FROM (${messageUnion(file, false)}) GROUP BY kind, peer ORDER BY last DESC, kind, peer`
+  const rows: Activity[] = []
+  let unidentified = 0
+  for (const row of file.db.prepare(sql).iterate()) {
+    if (typeof row.peer !== 'string' || !validPeer.test(row.peer)) { unidentified += Number(row.n); continue }
+    rows.push({ kind: row.kind as Kind, peer: row.peer, first_seen: Number(row.first),
+      last_active: Number(row.last), message_count: Number(row.n) })
+  }
+  file.activity = { rows, unidentified }
+  return file.activity
+}
+
+function findChats(snapshot: Snapshot, args: Args) {
   if (args.member || args.creator) qqError('QQ_OPTION_UNSUPPORTED')
   if (!snapshot.listing) {
-    const details = metadata(catalog, snapshot)
-    const db = catalog.open(snapshot.source.id)
-    const sql = `SELECT kind, peer, MAX(timestamp) last, MIN(timestamp) first, COUNT(*) n
-      FROM (${messageUnion(snapshot, false)}) GROUP BY kind, peer ORDER BY last DESC, kind, peer`
-    const chats: Chat[] = []
-    let unidentified = 0
-    for (const row of db.prepare(sql).iterate()) {
-      if (typeof row.peer !== 'string' || !validPeer.test(row.peer)) { unidentified += Number(row.n); continue }
-      const id = `qq:${snapshot.account}:${row.kind}:${row.peer}`
-      const info = details.get(id) || {}
-      chats.push({ id, kind: row.kind as Kind, name: info.name || row.peer, last_active: Number(row.last),
-        first_seen: Number(row.first), message_count: Number(row.n), member_count: info.member_count ?? null,
-        owner_id: info.owner ? `qq:${snapshot.account}:person:${info.owner}` : null, created_at: info.created_at ?? null,
-        created_source: info.created_at ? 'group_info.create_time' : null, created_confidence: info.created_at ? 'database' : null,
-        name_source: info.name ? 'contact_or_configured' : 'id' })
+    // Only compose the display list again. Each unchanged SQLite handle retains its own decoded rows.
+    const details = new Map<string, ChatMeta>()
+    for (const file of snapshot.auxiliary) {
+      for (const [key, meta] of metadata(file)) details.set(key, { ...details.get(key), ...meta })
     }
+    const { rows, unidentified } = activity(snapshot.messages)
+    const chats = rows.map(({ kind, peer, last_active, first_seen, message_count }) => {
+      const key = kind + ':' + peer, id = 'qq:' + snapshot.account + ':' + key
+      const info = details.get(key)
+      const name = snapshot.source.chat_names?.[id] ?? info?.name
+      return { id, kind, name: name || peer, last_active, first_seen, message_count,
+        member_count: info?.member_count ?? null,
+        owner_id: info?.owner ? `qq:${snapshot.account}:person:${info.owner}` : null, created_at: info?.created_at ?? null,
+        created_source: info?.created_at ? 'group_info.create_time' : null, created_confidence: info?.created_at ? 'database' : null,
+        name_source: name ? 'contact_or_configured' : 'id' }
+    })
     snapshot.listing = { chats, unidentified }
   }
   const query = String(args.query || '').toLowerCase(), owner = String(args.owner || '').toLowerCase()
@@ -203,7 +218,7 @@ async function readRows(db: DatabaseSync, snapshot: Snapshot, search: boolean, a
     where.push(`(${keys.join(',')}) ${desc ? '<' : '>'} (?, ?, CAST(? AS INTEGER), CAST(? AS INTEGER))`)
     params.push(...position)
   }
-  const statement = db.prepare(`SELECT * FROM (${messageUnion(snapshot, true)}) WHERE ${where.join(' AND ')}
+  const statement = db.prepare(`SELECT * FROM (${messageUnion(snapshot.messages, true)}) WHERE ${where.join(' AND ')}
     ORDER BY ${keys.map(k => k + ' ' + order).join(', ')} LIMIT ${maxScanned + 1}`)
   const messages = []
   let scanned = 0, used = 0, unresolved = 0, unidentified = 0, more = false
@@ -247,45 +262,54 @@ async function readRows(db: DatabaseSync, snapshot: Snapshot, search: boolean, a
 
 export class QQReader {
   private cached?: { revision: string; snapshot: Snapshot }
+  private files = new WeakMap<DatabaseSync, PreparedFile>()
   constructor(private catalog: Catalog) {}
-  clear() { this.cached = undefined }
+  clear() { this.cached = undefined; this.files = new WeakMap() }
   private revision(sources: Source[]) {
     const revisions = sources.map(s => {
       let stamp: string
       try { stamp = this.catalog.revision(s.id) }
       catch { stamp = 'unavailable' }
-      return [s.id, s.account, s.chat_names, stamp]
+      return [s.id, s.account, s.role, stamp]
     })
-    return createHash('sha256').update(JSON.stringify(revisions)).digest('hex')
+    return createHash('sha256').update(JSON.stringify([this.catalog.manifestGeneration('qq'), revisions])).digest('hex')
+  }
+  private inspectFile(db: DatabaseSync): PreparedFile {
+    const cached = this.files.get(db)
+    if (cached) return cached
+    const tables = tableMap(db)
+    const descriptors = knownTables.filter(([, table]) => tables.has(table)).map(([kind, table]) => {
+      const columns = columnsFor(db, table)
+      if (required.some(name => !columns.has(name))) qqError('QQ_SCHEMA_UNSUPPORTED')
+      return { kind, table, columns, rowid: Boolean(tables.get(table)) }
+    })
+    const metadataTables = ['group_list', 'group_detail_info_ver1', 'profile_info_v6'].filter(t => tables.has(t))
+    const file = { db, descriptors, metadataTables }
+    this.files.set(db, file)
+    return file
   }
   private inspect(sources: Source[]): Snapshot {
     let result: Snapshot | undefined, omitted = 0
-    const auxiliary: Source[] = []
+    const auxiliary: PreparedFile[] = []
     let firstError: unknown
     for (const source of sources) {
-      let db: DatabaseSync, tables: Map<string, boolean>
+      let file: PreparedFile
       try {
-        db = this.catalog.open(source.id)
-        tables = tableMap(db)
+        file = this.inspectFile(this.catalog.open(source.id))
       } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'QQ_SCHEMA_UNSUPPORTED') throw error
         // A missing optional profile database must not take prepared message history offline.
         if (source.role && ['message', 'messages', 'msg'].includes(source.role)) throw error
         firstError ??= error
         omitted++
         continue
       }
-      const isAuxiliary = ['group_list', 'group_detail_info_ver1', 'profile_info_v6'].some(t => tables.has(t))
-      if (isAuxiliary) auxiliary.push(source)
-      const descriptors = knownTables.filter(([, table]) => tables.has(table)).map(([kind, table]) => {
-        const columns = columnsFor(db, table)
-        if (required.some(name => !columns.has(name))) qqError('QQ_SCHEMA_UNSUPPORTED')
-        return { kind, table, columns, rowid: Boolean(tables.get(table)) }
-      })
-      if (!descriptors.length) { if (!isAuxiliary) omitted++; continue }
+      if (file.metadataTables.length) auxiliary.push(file)
+      if (!file.descriptors.length) { if (!file.metadataTables.length) omitted++; continue }
       if (result) qqError('QQ_SOURCE_AMBIGUOUS')
       const account = source.account || source.id
       if (!validAccount.test(account)) qqError('QQ_ACCOUNT_INVALID')
-      result = { source, account, descriptors, auxiliary, omitted: 0 }
+      result = { source, account, messages: file, auxiliary, omitted: 0 }
     }
     if (!result && firstError) throw firstError
     if (!result) qqError(sources.length ? 'QQ_SCHEMA_UNSUPPORTED' : 'QQ_SOURCE_REQUIRED')
@@ -299,13 +323,16 @@ export class QQReader {
     const sources = this.catalog.list('qq')
     const revision = this.revision(sources)
     if (cursorRevision && revision !== cursorRevision) qqError('CURSOR_STALE')
-    if (revision !== this.cached?.revision) this.cached = { revision, snapshot: this.inspect(sources) }
+    if (revision !== this.cached?.revision) {
+      this.cached = undefined
+      this.cached = { revision, snapshot: this.inspect(sources) }
+    }
     const snapshot = this.cached!.snapshot
     let data: Args
     if (tool === 'get_status') {
       data = { state: 'ready', capabilities: { text: true, live: false, complete_group_members: false, media: false, quotes: false },
-        tables: snapshot.descriptors.map(d => d.table), diagnostic: { source: 'prepared_sqlite', database: true } }
-    } else if (tool === 'find_chats') data = findChats(this.catalog, snapshot, args)
+        tables: snapshot.messages.descriptors.map(d => d.table), diagnostic: { source: 'prepared_sqlite', database: true } }
+    } else if (tool === 'find_chats') data = findChats(snapshot, args)
     else data = await readRows(this.catalog.open(snapshot.source.id), snapshot, tool === 'search_messages', args, signal)
     if (this.revision(this.catalog.list('qq')) !== revision) qqError('QQ_SOURCE_BUSY')
     return { data, uin: snapshot.account, revision, omitted: snapshot.omitted }

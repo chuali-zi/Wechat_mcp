@@ -49,7 +49,7 @@ function fixture() {
   const catalog = new Catalog(manifest)
   const tools = new QQTools(catalog, 'UTC')
   const call = async (name: string, args = {}, signal?: AbortSignal) => (await tools.call(name, args, signal)).structuredContent as any
-  return { path, groups, manifest, dir, call, close: () => { tools.close(); catalog.close(); rmSync(dir, { recursive: true, force: true }) } }
+  return { path, groups, manifest, dir, call, catalog, close: () => { tools.close(); catalog.close(); rmSync(dir, { recursive: true, force: true }) } }
 }
 
 test('QQ exposes the four original read tools and decodes only known protobuf elements', () => {
@@ -181,4 +181,23 @@ test('QQ reads physical SQLite metadata even when a source contains same-named c
     const found = await f.call('qq_find_chats')
     assert.deepEqual(found.data.chats.map((chat: any) => chat.id), ['qq:123:private:456'])
   } finally { f.close() }
+})
+
+test('retired QQ pages release capacity immediately after updating the manifest', async t => {
+  const f = fixture()
+  t.after(f.close)
+  const args = { range, chat_ids: ['qq:123:private:456'], limit: 1 }
+  let old = ''
+  for (let i = 0; i < 256; i++) {
+    const read = await f.call('qq_read_messages', args)
+    assert.equal(read.success, true)
+    old = read.coverage.next_cursor
+  }
+  assert.equal((await f.call('qq_read_messages', args)).error.code, 'QQ_CURSOR_LIMIT')
+  writeFileSync(f.manifest, JSON.stringify({ version: 1, sources: [
+    { id: 'messages', platform: 'qq', account: '123', path: f.path },
+  ] }))
+  f.catalog.refreshManifest(true)
+  assert.equal((await f.call('qq_read_messages', args)).success, true)
+  assert.equal((await f.call('qq_read_messages', { cursor: old })).error.code, 'CURSOR_STALE')
 })

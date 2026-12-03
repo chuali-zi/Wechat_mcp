@@ -19,6 +19,8 @@
 
 ## 盘点一个副本
 
+`list_sources` 的 `reload` 报告清单状态（`ready`、`blocked` 或 `unconfigured`）及最近一次生效变更的版本和条目数。`refresh_sources({})` 立即重新校验原清单，返回本次清单变更的 `added / updated / removed` 和当前源诊断。这些计数描述授权条目。替换相同路径下的 SQLite 内容可以改变快照版本而不增加清单计数。状态只显示源别名、计数和诊断。
+
 | MCP 调用 | 返回内容 |
 | --- | --- |
 | `list_sources({})` | 所有授权条目的别名、平台、结构标签、SQLite `application_id`、`user_version`、表数及元数据不完整的表数。每个文件独立报告可用性。 |
@@ -64,4 +66,4 @@ QQ 消息与群或私聊资料按同账号下的类型和对端标识关联。�
 
 历史微信适配器标注为 4.x。结构识别按表名和字段进行，`recognized` 表示该源至少有一个匹配的签名；签名不证明全部分片、全部聊天或整个客户端版本都可读。不同功能还会核对其必需列。`user_version` 和 `application_id` 是 SQLite 文件里的整数，不能反推出微信/QQ 发行版本。`unknown_schema` 保留可用的结构清单；缺损或非 SQLite 文件返回 `SOURCE_INVALID`，缺少文件返回 `SOURCE_UNAVAILABLE`，存在日志边车等不适合不可变读取的状态返回 `SOURCE_NOT_PREPARED`。
 
-源连接使用 SQLite 只读和 immutable 模式，禁用扩展、可信 schema 和写查询。状态数据库写在独立目录。相同源的连接及结构复用；源的文件身份、大小或纳秒时间戳变化会使其失效，新的读取将重新打开。应在客户端空闲时原子替换完整副本，Windows 如因打开句柄阻止替换，应关闭 MCP 后再换。变更清单后重启。首次诊断未要求全库检查时，`integrity: unchecked`；即使 `quick_check` 通过也只表示通过 SQLite 快速结构检查，不能证明数据采集的完整性。
+源连接使用 SQLite 只读和 immutable 模式，禁用扩展、可信 schema 和写查询。状态数据库写在独立目录。相同源的连接及结构复用；源的文件身份、大小或纳秒时间戳变化会使其失效，新的读取将重新打开。准备好新副本后，请原子替换完整文件，或使用新文件名并原子替换原清单。后者同样适用于 Windows 上旧文件被占用的情况。服务在每次调用时检查清单。未配置清单的进程需要通过本地启动参数指定授权文件。首次诊断未要求全库检查时，`integrity: unchecked`；即使 `quick_check` 通过也只表示通过 SQLite 快速结构检查，不能证明数据采集的完整性。
