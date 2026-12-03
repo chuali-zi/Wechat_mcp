@@ -140,7 +140,8 @@ async function getRawBatch(runtime: Runtime, scan: ScanChat, state: ScanState, s
         afterPosition = [row.create_time ?? row.createTime, row.sort_seq ?? row.sortSeq ?? 0, row.local_id ?? row.localId ?? 0, row._relative_db ?? '']
       }
     }
-    const opened = await runtime.call('openMessageCursor', { sessionId: scan.sessionId, batchSize: state.filters.batchSize || 100, ascending: state.filters.direction !== 'desc', boundedRange: true, beginTimestamp: state.filters.begin, endTimestamp: state.filters.finish, ...(afterPosition ? { afterPosition } : {}) }, signal)
+    const opened = await runtime.call('openMessageCursor', { sessionId: scan.sessionId, batchSize: state.filters.batchSize || 100, ascending: state.filters.direction !== 'desc', boundedRange: true, beginTimestamp: state.filters.begin, endTimestamp: state.filters.finish,
+      ...(state.tool === 'list_attachments' && { attachmentKind: state.filters.attachmentKind }), ...(afterPosition ? { afterPosition } : {}) }, signal)
     if (!opened?.success) throw fail('READ_FAILED', opened?.error || '无法打开消息游标。', true)
     scan.cursor = opened.cursor
   }
@@ -150,7 +151,7 @@ async function getRawBatch(runtime: Runtime, scan: ScanChat, state: ScanState, s
   for (const row of rows) {
     scan.scanned++
     const message = normalizeMessage(row, { accountId: (state as any).accountId, accountScope: (state as any).accountScope, sessionId: scan.sessionId })
-    addUnresolved(state.unresolvedContent, message)
+    if (state.tool !== 'list_attachments') addUnresolved(state.unresolvedContent, message)
     scan.pending.push(message)
     if (scan.ranges.length) scan.ranges[scan.ranges.length - 1].end = message.sent_at
     else scan.ranges.push({ start: message.sent_at, end: message.sent_at })
@@ -169,6 +170,17 @@ async function getRawBatch(runtime: Runtime, scan: ScanChat, state: ScanState, s
 function passFilter(message: any, filters: Record<string, any>, scope: string): boolean {
   if (filters.sender_ids?.length && !filters.sender_ids.includes(message.sender_id)) return false
   if (filters.types?.length && !filters.types.includes(message.type)) return false
+  if (filters.attachmentKind && (filters.name || filters.extension)) {
+    const attachment = message.attachment
+    const name = normalizeSearch(attachment?.name || attachment?.title || '')
+    if (filters.name && !name.includes(filters.name)) return false
+    if (filters.extension) {
+      const basename = name.split(/[\\/]/).pop() || ''
+      const matches = basename.lastIndexOf('.') > 0 ? basename.endsWith('.' + filters.extension)
+        : normalizeSearch(attachment?.file_type || '').replace(/^\./, '') === filters.extension
+      if (!matches) return false
+    }
+  }
   if (filters.mentions) {
     if (filters.mentions === 'self' && !(message.mentions.person_ids || []).includes(filters.selfId)) return false
     if (filters.mentions === 'all' && !message.mentions.everyone) return false
@@ -255,15 +267,19 @@ async function scanPage(runtime: Runtime, conn: Awaited<ReturnType<Runtime['ensu
   ;(state as any).accountId = conn.accountId; (state as any).accountScope = conn.accountScope
   const started = Date.now(); const candidates: any[] = []
   const scanBudgetMs = state.filters.scanBudgetMs || 4200
+  const listing = state.tool === 'list_attachments'
+  const scanLimit = listing ? 2048 : Infinity
+  let examined = 0
   let candidateChars = 0
   const addCandidate = (message: any) => {
     candidates.push(message)
+    if (listing) candidateChars += JSON.stringify(message).length + 1
     if ((state.tool === 'read_messages' || state.tool === 'read_conversation') && maxChars !== Infinity) {
       candidateChars += codePoints(JSON.stringify(project ? project(message) : state.filters.format === 'compact' || state.tool === 'read_conversation'
         ? compactMessage(message, 'C1', message.sender_id ? 'P1' : null) : message)).length + 1
     }
   }
-  while (Date.now() - started < scanBudgetMs && candidates.length < limit && candidateChars < maxChars && !signal?.aborted) {
+  while (Date.now() - started < scanBudgetMs && examined < scanLimit && candidates.length < limit && candidateChars < maxChars && !signal?.aborted) {
     if (state.pending.length) { addCandidate(state.pending.shift()); continue }
     const missingHeads = state.chats.filter(c => !c.done && !c.pending.length)
     for (const c of missingHeads) await getRawBatch(runtime, c, state, signal)
@@ -273,6 +289,7 @@ async function scanPage(runtime: Runtime, conn: Awaited<ReturnType<Runtime['ensu
     })
     if (heads.length) {
       const c = heads[0]; const m = c.pending.shift()
+      examined++
       if (passFilter(m, state.filters, conn.accountScope) && (state.tool !== 'search_messages' || matchMessage(m, state.filters))) addCandidate(m)
       continue
     }
@@ -280,7 +297,7 @@ async function scanPage(runtime: Runtime, conn: Awaited<ReturnType<Runtime['ensu
   }
   const fitted = state.tool === 'search_messages'
     ? fitSearchHits(candidates, state.filters.terms || [], state.filters.fields || ['text', 'quote', 'attachment_title'], maxChars)
-    : { ...(maxChars === Infinity || project ? { emitted: candidates, tail: [], truncated: false } : pushWithinBudget([], candidates, maxChars, undefined, state.filters.format === 'compact' || state.tool === 'read_conversation')), sources: candidates }
+    : { ...(listing || maxChars === Infinity || project ? { emitted: candidates, tail: [], truncated: false } : pushWithinBudget([], candidates, maxChars, undefined, state.filters.format === 'compact' || state.tool === 'read_conversation')), sources: candidates }
   state.pending.unshift(...fitted.tail)
   state.returnedCount += fitted.emitted.length
   const done = state.chats.every(c => c.done && !c.pending.length) && !state.pending.length
@@ -492,6 +509,7 @@ async function scanTool(runtime: Runtime, tool: string, args: any, signal?: Abor
     const range = timeRange(args.range, new Date())
     const chats = args._globalSearch ? (args.chat_ids || []).map((id: string) => ({ id, sessionId: decodeChatId(id, conn.accountScope) })) : idSessions(conn, args.chat_ids)
     const filters: any = { direction: args.direction || 'asc', begin: range.begin, finish: range.finish, sender_ids: args.sender_ids, types: args.types, mentions: args.mentions, selfId: personId(conn.accountScope, conn.accountId), terms: args.query?.terms, operator: args.query?.operator, fields: args.query?.fields, bucket: args.bucket }
+    if (tool === 'list_attachments') Object.assign(filters, { attachmentKind: args.kind || 'all', name: args.name, extension: args.extension })
     if ((tool === 'read_messages' || tool === 'read_conversation' || tool === 'list_attachments') && args.after_message) {
       if (args.range || chats.length !== 1) throw fail('INVALID_ARGUMENT', 'after_message 仅用于单会话，且不能与 range 同时使用。')
       const anchor = decodeMessageId(args.after_message, conn.accountScope)
@@ -523,13 +541,13 @@ async function scanTool(runtime: Runtime, tool: string, args: any, signal?: Abor
   const page = await cursors.advance<ScanState, any>(token, version, async (s) => {
     if (s.tool !== tool) throw fail('INVALID_ARGUMENT', '请使用创建该游标的同一工具续读。')
     const scanned = await scanPage(runtime, conn, s, s.filters.limit, s.filters.maxChars, signal, project ? message => project(message, s.filters.presentation) : undefined)
-    if (['read_messages', 'search_messages', 'list_attachments'].includes(tool)) {
-      const { resolveLocalAttachment } = await import('./media')
-      for (const message of scanned.sources) {
-        if (message.attachment && ['image', 'file'].includes(message.type)) {
-          const local = await resolveLocalAttachment(runtime, message, signal)
-          Object.assign(message.attachment, { availability: local.available ? 'available' : 'not_downloaded', downloaded: local.available, variant: local.variant })
-        }
+    const mediaMessages = scanned.sources.filter((m: any) => m.attachment && (m.type === 'image' || m.type === 'file'))
+    if (['read_messages', 'search_messages', 'list_attachments'].includes(tool) && mediaMessages.length) {
+      const { createAttachmentResolver } = await import('./media')
+      const resolve = createAttachmentResolver(runtime, signal)
+      for (const message of mediaMessages) {
+        const { available, ...metadata } = resolve(message)
+        Object.assign(message.attachment, metadata, { downloaded: available })
       }
     }
     const queryFreshness = await verifiedFreshness(runtime, freshness, signal)
@@ -538,10 +556,15 @@ async function scanTool(runtime: Runtime, tool: string, args: any, signal?: Abor
     const hydrated = await hydrateNames(runtime, conn, sourceMessages, [], signal)
     let truncated = scanned.truncated
     const maxChars = s.filters.maxChars
+    const listing = tool === 'list_attachments'
     const estimate = () => {
-      const more = !scanned.done || s.pending.length > 0 || s.chats.some(c => c.pending.length > 0 || !c.done)
+      const more = !scanned.done || s.pending.length > 0 || s.chats.some(c => c.pending.length > 0 || !c.done) || (listing && truncated)
       const scope = s.scope
-      const coverage = makeCoverage(scope, s.chats, messages.length, scanned.done, more ? 'A'.repeat(24) : null, truncated, sourceMessages, s.unresolvedContent)
+      // Attachment availability is established after matching. Summarize the
+      // records actually delivered, including earlier pages, with that evidence.
+      const unresolved = listing ? structuredClone(s.unresolvedContent) : s.unresolvedContent
+      if (listing) for (const message of messages) addUnresolved(unresolved, message)
+      const coverage = makeCoverage(scope, s.chats, messages.length, listing ? !more : scanned.done, more ? 'A'.repeat(24) : null, truncated, sourceMessages, unresolved)
       markUnidentified(coverage, scope.unidentified_chat_tables)
       const displayed = messages
       const visibleIds = new Set(sourceMessages.flatMap((m: any) => [m.chat_id, m.sender_id, m.quote?.sender_id, ...(m.mentions?.person_ids || [])].filter(Boolean)))
@@ -556,7 +579,24 @@ async function scanTool(runtime: Runtime, tool: string, args: any, signal?: Abor
       return { data, more }
     }
     let built = estimate()
-    while (Array.from(JSON.stringify(built.data)).length > maxChars && messages.length) {
+    // Keep an attachment and its source locator together. A partial filename
+    // must not reappear as another attachment on the next page.
+    if (listing && messages.length && Array.from(JSON.stringify(built.data)).length > maxChars) {
+      const whole = messages
+      let low = 0, high = whole.length - 1
+      truncated = true
+      while (low < high) {
+        const mid = Math.ceil((low + high) / 2)
+        sourceMessages = messages = whole.slice(0, mid)
+        if (Array.from(JSON.stringify(estimate().data)).length <= maxChars) low = mid
+        else high = mid - 1
+      }
+      if (!low) throw fail('OUTPUT_BUDGET_TOO_SMALL', 'max_chars 不足以容纳一条完整附件记录。', false, '请提高 max_chars 后重新查询。')
+      sourceMessages = messages = whole.slice(0, low)
+      s.pending.unshift(...whole.slice(low))
+      built = estimate()
+    }
+    while (!listing && Array.from(JSON.stringify(built.data)).length > maxChars && messages.length) {
       const index = messages.length - 1
       const last = messages[index]
       if ((tool === 'read_messages' || tool === 'read_conversation' || tool === 'list_attachments') && codePoints(last.text || '').length > 1) {
@@ -586,6 +626,7 @@ async function scanTool(runtime: Runtime, tool: string, args: any, signal?: Abor
     }
     if (messages.length === 0 && s.pending.length > 0 && Array.from(JSON.stringify(built.data)).length + 300 > maxChars) throw fail('OUTPUT_BUDGET_TOO_SMALL', 'max_chars 不足以容纳一条消息及其引用元数据。', false, '请将 max_chars 提高后重开或续读。')
     if (Array.from(JSON.stringify(built.data)).length > maxChars) throw fail('OUTPUT_BUDGET_TOO_SMALL', 'max_chars 不足以容纳必要的响应元数据。', false, '请将 max_chars 提高到至少 1000。')
+    if (listing) for (const message of messages) addUnresolved(s.unresolvedContent, message)
     const hasMore = built.more || s.pending.length > 0
     return { state: s, hasMore, value: { data: built.data } }
   })
@@ -596,7 +637,17 @@ async function scanTool(runtime: Runtime, tool: string, args: any, signal?: Abor
 
 export async function listAttachments(runtime: Runtime, args: any, signal?: AbortSignal) {
   checkCursorArgs(args)
-  return scanTool(runtime, 'list_attachments', args.cursor ? args : { chat_ids: [args.chat_id], range: args.range, direction: args.direction, limit: args.limit, max_chars: args.max_chars, types: args.kind && args.kind !== 'all' ? [args.kind] : ['image', 'file'] }, signal)
+  if (args.cursor) return scanTool(runtime, 'list_attachments', args, signal)
+  if (Boolean(args.chat_id) === Boolean(args.chat_ids)) throw fail('INVALID_ARGUMENT', '请在 chat_id 和 chat_ids 中选择一种会话范围。')
+  const chatIds = args.chat_ids || [args.chat_id]
+  if (new Set(chatIds).size !== chatIds.length) throw fail('INVALID_ARGUMENT', 'chat_ids 中不能重复选择同一个会话。')
+  const extension = args.extension === undefined ? undefined : normalizeSearch(args.extension.trim()).replace(/^\./, '')
+  if (extension !== undefined && !/^[\p{L}\p{N}][\p{L}\p{N}_+-]*(?:\.[\p{L}\p{N}][\p{L}\p{N}_+-]*)*$/u.test(extension))
+    throw fail('INVALID_ARGUMENT', 'extension 必须是单个文件后缀，如 pdf 或 tar.gz。')
+  return scanTool(runtime, 'list_attachments', {
+    ...args, chat_ids: chatIds, name: args.name && normalizeSearch(args.name), extension,
+    types: args.kind && args.kind !== 'all' ? [args.kind] : ['image', 'file'],
+  }, signal)
 }
 
 export async function readMessages(runtime: Runtime, args: any, signal?: AbortSignal) { checkCursorArgs(args); return scanTool(runtime, 'read_messages', args, signal) }

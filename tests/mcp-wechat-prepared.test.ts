@@ -87,6 +87,24 @@ test('catalog revisions invalidate open read cursors and metadata caches', t => 
   utimesSync(join(root, 'a.db'), new Date('2020-01-01'), new Date('2020-01-01'))
   assert.throws(() => call('fetchMessageBatch', { cursor }), { code: 'CURSOR_STALE' })
 })
+test('attachment cursor decodes packed pictures, stickers and app records without decoding unrelated text bodies', t => {
+  const { root, call } = fixture(t)
+  const db = new DatabaseSync(join(root, 'a.db'))
+  try {
+    const insert = db.prepare('INSERT INTO ' + table + ' VALUES(?,?,?, ?,1,1700000006,?,?)')
+    insert.run(20, 20, 1, 20, Buffer.from([0xff, 0xff]), 77)
+    insert.run(21, 21, (5n << 32n) + 3n, 21, '<img/>', 0)
+    insert.run(22, 22, 47, 22, '<emoji/>', 0)
+    insert.run(23, 23, (6n << 32n) + 49n, 23, '<appmsg><type>6</type></appmsg>', 0)
+  } finally { db.close() }
+  const select = (kind: string) => {
+    const { cursor } = call('openMessageCursor', { sessionId: room, attachmentKind: kind, ascending: true, batchSize: 20 })
+    return call('fetchMessageBatch', { cursor }).rows.map((r: any) => r.server_id)
+  }
+  assert.deepEqual(select('image'), ['21', '22'])
+  assert.deepEqual(select('file'), ['23'])
+  assert.deepEqual(select('all'), ['21', '22', '23'])
+})
 test('cross-shard conflicting copies surface a typed error', t => {
   const { call } = fixture(t, true)
   const { cursor } = call('openMessageCursor', { sessionId: room, batchSize: 5, ascending: true })

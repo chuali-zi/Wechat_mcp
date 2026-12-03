@@ -10,7 +10,7 @@
 | 消息数、日期、类型、按会话/群/年聚合 | `get_chat_overview`、`get_chat_statistics`；原始列可另行分页核对 | 新统计需要显式会话和时间范围。超出资源预算要缩小范围重查。 |
 | 表清单、元数据、列、索引、关联、库检查 | `inspect_schema`、`list_sources` 和 `read_table_rows` | 支持未知结构的盘点，以及普通 rowid 表上的固定查询。内部 Python RPC 和任意 SQL 接口退出产品。 |
 | 明文阅读、技术字段、长文整段导出、重启恢复引用 | `read_conversation`、`get_conversation_context`、`export_conversation`、`export_messages` | 每次导出独立建目录。导出根可在本地启动时授权；失败、取消和不完整来源可从 manifest/coverage 判断。 |
-| 图片、文件、本地路径、预览和图片块 | 同名附件/媒体工具；明确提供 prepared_asset 库 | 改为准备好的文件字节。旧 DAT、WXGF 容器、账号附件目录扫描和解密链退出运行时；此类资源需在授权的准备阶段另行转换。 |
+| 图片、文件、本地路径、预览和图片块 | 同名附件/媒体工具与 prepared_asset 库。2.0.2 增加选定 UTF-8 文件的正文检索工具 `search_attachment_text` | 原有清单、三列资源表及 ID 可继续使用。2.0.2 显式请求 HEIC 原图时返回 HEIC 字节，JPEG 阅读版使用 preview。旧 DAT、WXGF 容器需要预先准备。见[附件指南](media.md)。 |
 | QQ 文本、群与联系人资料、覆盖名、筛选分页 | 四个 `qq_*` 工具，按列签名识别 QQ NT 表与可选资料库 | QQ 本人标识依赖账号配置。语音、图片内容、完整成员名单、引用和未知元素保持明确的未解析状态。 |
 | 账号/目录发现、进程、密钥、SQLCipher、监视 live/WAL、旧 profile 与应用锁 | 从操作者准备的自包含 SQLite 开始 | 在线库准备、获取密钥、进程访问和自动发送均不属于本版入口。旧加密库或受锁配置不能直接作为输入。 |
 | 应用启动器、客户端注册、默认路径 | 独立 stdio、`wechat-mcp.cmd`、产品目录和独立发行包 | 旧 JSON/TOML 客户端注册可显式预演并旁路迁移。新片段不覆盖旧文件，提供校验回退；旧源配置和密钥留在原处。 |

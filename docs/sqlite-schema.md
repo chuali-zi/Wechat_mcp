@@ -46,7 +46,7 @@
 | `hardlink.db` → `image_hardlink_info_v4, dir2id` | 历史查询使用 `md5, file_name, type, dir1, dir2, modify_time`、`dir2id.username`。 | 两个目录引用分别指向 `dir2id.rowid`。盘点支持这个结构；索引中的文件名不授予文件系统访问。 |
 | `media/media_N.db` | 历史合成夹具示例 `media_item(id INTEGER PRIMARY KEY, file_name TEXT)`。 | 表名和列仅是测试样本。实际副本按结构枚举。 |
 | `sns.db` | 历史后端按名称解析该库，基线缺少可验证的朋友圈业务表字段契约。 | 可枚举显式提供的普通 SQLite；业务结构标签可为 `unknown_schema`。 |
-| 2.0 自定义资源源，`role=assets` → `prepared_asset` | `md5 TEXT PRIMARY KEY, mime_type TEXT, content BLOB`。 | 产品扩展，使用消息中的 MD5 选择用户已导出的资源。 |
+| 产品自定义资源源，`role=assets` → `prepared_asset` | `md5 TEXT PRIMARY KEY, mime_type TEXT, content BLOB`。2.0.2 可选 `variant TEXT`，记录 `original`、`standard` 或 `thumbnail`。 | 通过消息提供的摘要匹配同账号的已授权资源。额外列和角色是产品输入约定，已用合成夹具验证；具体用法见[附件指南](media.md)。 |
 
 旧合成库验证文本主键、整数主键及其 SQLite 自动索引。2.0 目录测试还构造了部分复合索引、逆序列和显式外键。这里没有关于微信真实分库索引名称或列顺序的静态承诺，`inspect_schema` 返回当前副本的实际值。
 

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -12,7 +13,58 @@ const machine = process.platform === 'win32' ? 'node.exe' : 'node'
 const runtime = join(bundle, 'runtime', machine)
 const entry = join(bundle, 'build', 'mcp', 'server.cjs')
 const temp = mkdtempSync(join(tmpdir(), 'wechat portable fixture '))
-const client = new Client({ name: 'portable-smoke', version: '2.0.1' })
+const client = new Client({ name: 'portable-smoke', version: '1' })
+
+// Exercise the packaged server and its native codec using synthetic files only.
+async function checkAttachments(publish, contacts) {
+  const md5 = bytes => createHash('md5').update(bytes).digest('hex')
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAAC0lEQVQImWNgwAQAABQAAWX1h1kAAAAASUVORK5CYII=', 'base64')
+  const file = Buffer.from('portable fixture document')
+  const peer = 'portable-fixture-chat'
+  const messages = { ...contacts, id: 'messages', role: 'message', path: 'messages.db' }
+  const assets = { ...contacts, id: 'assets', role: 'assets', path: 'assets.db' }
+  const db = new DatabaseSync(join(temp, messages.path))
+  try {
+    const table = 'Msg_' + md5(peer)
+    db.exec(`CREATE TABLE Name2Id(user_name TEXT); CREATE TABLE SessionTable(username TEXT PRIMARY KEY, last_timestamp INTEGER);
+      CREATE TABLE ${table}(local_id INTEGER, server_id INTEGER, local_type INTEGER, sort_seq INTEGER, real_sender_id INTEGER, create_time INTEGER, message_content TEXT)`)
+    db.prepare('INSERT INTO Name2Id VALUES(?)').run(contacts.account)
+    db.prepare('INSERT INTO SessionTable VALUES(?, ?)').run(peer, 1700000002)
+    const insert = db.prepare('INSERT INTO ' + table + ' VALUES(?, ?, ?, ?, 1, ?, ?)')
+    insert.run(1, 1, 3, 1, 1700000001, `<img md5="${md5(png)}"/>`)
+    insert.run(2, 2, 49, 2, 1700000002, `<appmsg><title>portable.txt</title><type>6</type><appattach><md5>${md5(file)}</md5></appattach></appmsg>`)
+  } finally { db.close() }
+  const storage = new DatabaseSync(join(temp, assets.path))
+  try {
+    storage.exec('CREATE TABLE prepared_asset(md5 TEXT PRIMARY KEY, mime_type TEXT, content BLOB)')
+    const insert = storage.prepare('INSERT INTO prepared_asset VALUES(?, ?, ?)')
+    insert.run(md5(png), 'image/png', png)
+    insert.run(md5(file), 'text/plain', file)
+  } finally { storage.close() }
+  publish([contacts, messages, assets])
+  async function call(name, args) {
+    const result = await client.callTool({ name, arguments: args })
+    assert.equal(result.structuredContent?.success, true, name + ' ' + (result.structuredContent?.error?.code || ''))
+    return result
+  }
+  const found = await call('find_chats', { query: peer })
+  const chat_id = found.structuredContent.data.chats[0].id
+  const range = { start: '2023-11-14T00:00:00Z', end: '2023-11-15T00:00:00Z' }
+  const list = await call('list_attachments', { chat_id, range })
+  const records = list.structuredContent.data.messages
+  assert.equal(records.length, 2)
+  const image = records.find(row => row.type === 'image')
+  const doc = records.find(row => row.type === 'file')
+  const filtered = await call('list_attachments', { chat_id, range, name: 'portab', extension: '.TXT' })
+  assert.deepEqual(filtered.structuredContent.data.messages.map(row => row.id), [doc.id])
+  const viewed = await call('get_media', { message_id: image.id, representation: 'image', quality: 'preview' })
+  const preview = viewed.content.find(block => block.type === 'image')
+  assert.equal(preview?.mimeType, 'image/jpeg')
+  assert.deepEqual(Buffer.from(preview.data, 'base64').subarray(0, 3), Buffer.from([255, 216, 255]))
+  const copied = await call('get_attachment', { attachment_id: doc.attachment.id })
+  assert.deepEqual(readFileSync(copied.structuredContent.data.local_path), file)
+}
+
 try {
   const empty = join(temp, 'empty path')
   mkdirSync(empty)
@@ -64,10 +116,11 @@ try {
   const revoked = await client.callTool(query)
   assert.equal(revoked.isError, true)
   assert.equal(revoked.structuredContent?.error?.code, 'SOURCE_UNKNOWN')
+  await checkAttachments(publish, contacts)
   const codec = spawnSync(runtime, ['-e', "require('heic-decode');require('sharp')({ create:{ width:1,height:1,channels:3,background:'black' } }).png().toBuffer().catch(() => { process.exitCode=1 })"],
     { env, cwd: bundle, encoding: 'utf8', timeout: 15000 })
   assert.equal(codec.status, 0, codec.error?.message || codec.stderr)
-  console.log(JSON.stringify({ packaged_stdio: true, schema_verified: true, hot_reload_verified: true, available_tools: tools.length, path_entries_with_programs: 0, codecs_loaded: true }))
+  console.log(JSON.stringify({ packaged_stdio: true, schema_verified: true, hot_reload_verified: true, image_preview: true, file_export: true, available_tools: tools.length, path_entries_with_programs: 0, codecs_loaded: true }))
 } finally {
   await client.close()
   rmSync(temp, { recursive: true, force: true })

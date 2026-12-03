@@ -1,6 +1,6 @@
 {
   "name": "wechat-mcp",
-  "version": "2.0.1",
+  "version": "2.0.2",
   "description": "Local stdio MCP for explicitly prepared WeChat and QQ SQLite snapshots",
   "license": "CC-BY-NC-SA-4.0",
   "author": {
@@ -21,7 +21,8 @@
     "check:mcp": "node build/mcp/server.cjs --check",
     "package:portable": "node scripts/package-portable.mjs",
     "bench": "node scripts/bench-prepared.mjs",
-    "bench:reload": "node scripts/bench-hot-reload.mjs"
+    "bench:reload": "node scripts/bench-hot-reload.mjs",
+    "bench:media": "node scripts/bench-media.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.0",

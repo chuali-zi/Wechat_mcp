@@ -1,8 +1,10 @@
-import { TOOL_DEFINITIONS, argumentSchema, type ToolData } from './contracts'
+import { TOOL_DEFINITIONS, argumentSchema, type Freshness, type ToolData } from './contracts'
 import { attachCursorInvalidation, verifiedFreshness, clearCursors, findChats, getChatOverview, getGroupMembers, getMessageContext, getStatus, listAttachments, readMessages, searchMessages } from './query'
 import { exportDirectory, referencesFile } from './prepared/outputs'
 import type { McpRuntime } from './runtime'
 import { personId } from '../shared/chat/ids'
+import { basename } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { exportMessages, type ExportProgress } from './export'
 import { ConversationTools } from './conversation'
 
@@ -14,6 +16,14 @@ function result(data: ToolData, extra: Array<Record<string, unknown>> = []): Cal
     structuredContent: data as unknown as Record<string, unknown>,
     ...(data.success ? {} : { isError: true }),
   }
+}
+async function mediaReply(runtime: McpRuntime, data: Record<string, unknown>, start: Freshness,
+  signal?: AbortSignal, content: Array<Record<string, unknown>> = []) {
+  const connection = await runtime.ensureConnected(signal)
+  const freshness = await verifiedFreshness(runtime, start, signal)
+  return result({ schema_version: '1', success: true,
+    account: { id: connection.accountScope, self_id: personId(connection.accountScope, connection.accountId) },
+    timezone: runtime.timezone, data, coverage: null, freshness, warnings: runtime.warnings?.() || [], error: null }, content)
 }
 function validObject(args: unknown): args is Record<string, any> {
   return !!args && typeof args === 'object' && !Array.isArray(args)
@@ -96,23 +106,42 @@ export function createTools(runtime: McpRuntime): { call(name: string, args: unk
               description: '服务端本机导出文件；完整性见 manifest.json。',
             })))
           }
+          case 'search_attachment_text': {
+            const { searchAttachmentText } = await import('./attachment-search')
+            const start = await runtime.getFreshness(signal)
+            const found = await searchAttachmentText(runtime, args.attachment_ids, args.query, signal)
+            return mediaReply(runtime, found, start, signal)
+          }
           case 'get_attachment':
           case 'get_media': {
             const media = await import('./media')
             if (name === 'get_attachment' && !args.attachment_id.startsWith('att:')) throw Object.assign(new Error('Invalid attachment ID'), { code: 'INVALID_ARGUMENT' })
             const messageId = name === 'get_attachment' ? args.attachment_id.slice(4) : args.message_id
             const start = await runtime.getFreshness(signal)
-            const output = await media.readMedia(runtime, messageId, name === 'get_attachment' ? { representation: 'file', quality: args.quality } : args, signal)
-            if (name === 'get_attachment' && args.inline_image && output.data.kind === 'image' && output.data.availability === 'available') {
-              const inline = await media.readMedia(runtime, messageId, { representation: 'image', quality: args.quality }, signal)
-              output.content = inline.content
-              if (!inline.content) output.data.inline_availability = inline.data.availability
+            const requestedQuality = { quality: args.quality, require_confirmed_original: args.require_confirmed_original }
+            const output = await media.readMedia(runtime, messageId, name === 'get_attachment' ? { representation: 'file', ...requestedQuality } : args, signal)
+            try {
+              if (name === 'get_attachment' && args.inline_image && output.data.kind === 'image' && output.data.availability === 'available') {
+                const inline = await media.readMedia(runtime, messageId, { representation: 'image', ...requestedQuality }, signal)
+                output.content = inline.content
+                output.data.inline_availability = inline.data.availability
+                if (inline.content) {
+                  output.data.inline_variant = inline.data.variant
+                  output.data.inline_mime_type = inline.data.mime_type
+                  output.data.inline_transformed = inline.data.transformed
+                } else output.data.inline_reason = inline.data.reason
+              }
+              const content: Array<Record<string, unknown>> = [...(output.content || [])]
+              const path = output.data.local_path
+              if (name === 'get_attachment' && typeof path === 'string') {
+                content.push({ type: 'resource_link', uri: pathToFileURL(path).href, name: basename(path),
+                  mimeType: output.data.mime_type, size: output.data.size, description: '此次请求在服务端本机生成的文件。' })
+              }
+              return await mediaReply(runtime, output.data, start, signal, content)
+            } catch (error) {
+              output.discardExport?.()
+              throw error
             }
-            const [connection, freshness] = await Promise.all([runtime.ensureConnected(signal), verifiedFreshness(runtime, start, signal)])
-            const mediaData: ToolData = { schema_version: '1', success: true,
-              account: { id: connection.accountScope, self_id: personId(connection.accountScope, connection.accountId) }, timezone: runtime.timezone,
-              data: output.data, coverage: null, freshness, warnings: runtime.warnings?.() || [], error: null }
-            return result(mediaData, output.content || [])
           }
           default: return result(failData(runtime, Object.assign(new Error('未知工具。'), { code: 'UNKNOWN_TOOL' })))
         }
@@ -120,7 +149,7 @@ export function createTools(runtime: McpRuntime): { call(name: string, args: unk
       }
       // Only restart a fresh read. Continuations must retain their original
       // version, and exports may already have written partial files.
-      const canRetry = !args.cursor && ['get_status', 'get_group_members', 'find_chats', 'read_messages', 'search_messages', 'get_chat_overview', 'get_message_context', 'get_media', 'get_attachment', 'list_attachments', 'read_conversation', 'get_conversation_context'].includes(name)
+      const canRetry = !args.cursor && ['get_status', 'get_group_members', 'find_chats', 'read_messages', 'search_messages', 'get_chat_overview', 'get_message_context', 'get_media', 'get_attachment', 'list_attachments', 'search_attachment_text', 'read_conversation', 'get_conversation_context'].includes(name)
       for (let attempt = 0; ; attempt++) {
         try { return await (runtime.withRead ? runtime.withRead(execute) : execute()) } catch (error: any) {
           if (attempt === 0 && canRetry && !signal?.aborted && ['BACKEND_EXITED', 'BACKEND_STOPPED', 'BACKEND_PROTOCOL_ERROR', 'NOT_CONNECTED', 'LIVE_READ_TIMEOUT', 'CURSOR_STALE'].includes(error?.code)) continue

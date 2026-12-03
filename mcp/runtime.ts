@@ -140,6 +140,7 @@ export class McpRuntime {
       return { schema_version: '1', success: true, account: { id: conn.accountScope, self_id: self }, timezone: this.timezone,
         data: { state: status.partial ? 'degraded' : 'ready', configured_account: conn.accountScope, self, mode_selection_source: 'manifest',
           capabilities: { text: status.messageShards > 0, quotes: status.messageShards > 0, compact_messages: true, message_export: 'local_files', local_images: 'prepared_blobs', live: false,
+            attachment_listing: status.messageShards > 0, attachment_text: 'prepared_utf8', attachment_text_search: 'selected_files',
             complete_group_members: groups.complete_group_members === true, voice_transcription: false, ocr: false }, recovery_actions: [] },
         coverage: null, freshness, warnings: this.warnings(), error: null }
     } catch (error: any) {

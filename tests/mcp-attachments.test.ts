@@ -10,10 +10,37 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import sharp from 'sharp'
 import { accountScope, messageId } from '../shared/chat/ids'
 import { McpRuntime } from '../mcp/runtime'
+import { createTools } from '../mcp/tools'
+import { pathToFileURL } from 'node:url'
 import { readMedia, resolveLocalAttachment } from '../mcp/media'
 import { normalizeMessage } from '../shared/chat/normalize'
 
 const md5 = (bytes: Buffer | string) => createHash('md5').update(bytes).digest('hex')
+
+test('a stale snapshot after attachment export retries without leaving an orphaned file', async () => {
+  const f = await fixture()
+  const runtime = new McpRuntime({ manifest: f.manifest, stateDir: f.stateDir })
+  const tools = createTools(runtime)
+  const readFreshness = runtime.getFreshness.bind(runtime)
+  let retried = false
+  runtime.getFreshness = async (signal, verify) => {
+    if (verify && !retried) {
+      retried = true
+      throw Object.assign(new Error('Synthetic snapshot replacement'), { code: 'CURSOR_STALE' })
+    }
+    return readFreshness(signal, verify)
+  }
+  try {
+    const result = await tools.call('get_attachment', { attachment_id: 'att:' + f.ids[1] })
+    assert.ok(retried)
+    assert.equal(result.structuredContent.success, true)
+    assert.equal(readdirSync(join(f.stateDir, 'media-cache')).length, 1)
+    const data = result.structuredContent.data as { local_path: string }
+    const link = result.content.find(block => block.type === 'resource_link')
+    assert.equal(link?.uri, pathToFileURL(data.local_path).href)
+    assert.deepEqual(readFileSync(data.local_path), f.file)
+  } finally { await tools.close(); f.close() }
+})
 const account = 'synthetic-owner', session = 'synthetic-room', scope = accountScope(account)
 // Solid red 16×16 generated with FFmpeg's color source and wrapped as a single hvc1 HEIF item.
 const heic = Buffer.from('AAAAGGZ0eXBoZWljAAAAAG1pZjFoZWljAAABOm1ldGEAAAAAAAAAIWhkbHIAAAAAAAAAAHBpY3QAAAAAAAAAAAAAAAAAAAAADnBpdG0AAAAAAAEAAAAeaWxvYwAAAABEAAABAAEAAAABAAABWgAAABYAAAAjaWluZgAAAAAAAQAAABVpbmZlAgAAAAABAABodmMxAAAAAL5pcHJwAAAAoGlwY28AAAB0aHZjQwEBYAAAAJAAAAAAAB7wAPz9+PgAAA8DoAABABhAAQwB//8BYAAAAwCQAAADAAADAB6VmAmhAAEAKEIBAQFgAAADAJAAAAMAAAMAHqCIRZZWaryvAWgIAAADAAgAAAMACECiAAEABkQBwXPQiQAAABRpc3BlAAAAAAAAABAAAAAQAAAAEHBpeGkAAAAAAwgICAAAABZpcG1hAAAAAAAAAAEAAQOBggMAAAAebWRhdAAAABIoAa8TgPUko/9oe7/OHn+hf4A=', 'base64')
@@ -63,9 +90,20 @@ test('production stdio returns verified file copies, image previews, original PN
     assert.equal(available.data.verification, 'indexed')
     const original = await call(f.ids[0], { representation: 'image', quality: 'original' })
     assert.deepEqual(Buffer.from((original.content as any[])[1].data, 'base64'), f.png)
+    assert.equal((original.structuredContent as any).data.original_confirmed, false)
+    const strict = await call(f.ids[0], { representation: 'image', require_confirmed_original: true })
+    assert.equal((strict.structuredContent as any).data.reason, 'original_not_confirmed')
+    assert.equal(strict.content.some(block => block.type === 'image'), false)
     const preview = await call(f.ids[0], { representation: 'image', quality: 'preview' })
     assert.equal((preview.content as any[])[1].mimeType, 'image/jpeg')
-    const converted = await call(f.ids[2], { representation: 'image', quality: 'original' })
+    const heicOriginal = await call(f.ids[2], { representation: 'image', quality: 'original' })
+    assert.equal((heicOriginal.content as any[])[1].mimeType, 'image/heic')
+    assert.deepEqual(Buffer.from((heicOriginal.content as any[])[1].data, 'base64'), heic)
+    assert.equal((heicOriginal.structuredContent as any).data.original_confirmed, false)
+    const exportedHEIC = await client.callTool({ name: 'get_attachment',
+      arguments: { attachment_id: 'att:' + f.ids[2], quality: 'original' } })
+    assert.deepEqual(readFileSync((exportedHEIC.structuredContent as any).data.local_path), heic)
+    const converted = await call(f.ids[2], { representation: 'image', quality: 'preview' })
     const decoded = await sharp(Buffer.from((converted.content as any[])[1].data, 'base64')).metadata()
     assert.deepEqual([decoded.format, decoded.width, decoded.height], ['jpeg', 16, 16])
     const attachment = async () => (await client.callTool({ name: 'get_attachment', arguments: { attachment_id: 'att:' + f.ids[1] } })).structuredContent as any
@@ -97,5 +135,38 @@ test('asset lookups restrict source role/account, reject output symlinks, and ho
     await assert.rejects(readMedia(runtime, f.ids[0], {}, AbortSignal.abort()), { code: 'CANCELLED' })
     const wrong = messageId(accountScope('unrelated'), session, f.rows[0])
     assert.equal((await readMedia(runtime, wrong)).data.reason, 'invalid_message_id')
+  } finally { await runtime.close(); f.close() }
+})
+
+test('scoped variant declarations separate an explicit source from thumbnails and preserve evidence conflicts', async () => {
+  const f = await fixture()
+  const source = join(f.root, 'assets.db')
+  const db = new DatabaseSync(source)
+  const pngHash = md5(f.png), thumbHash = md5(heic)
+  db.exec('ALTER TABLE prepared_asset ADD COLUMN variant TEXT')
+  db.prepare("UPDATE prepared_asset SET variant='thumbnail' WHERE md5=?").run(thumbHash)
+  db.close()
+  const runtime = new McpRuntime({ manifest: f.manifest, stateDir: f.stateDir })
+  try {
+    const make = (attrs: string) => normalizeMessage({...f.rows[0], message_content: '<img ' + attrs + '/>'},
+      { accountId: account, accountScope: scope, sessionId: session })
+    assert.deepEqual((await resolveLocalAttachment(runtime, make(`md5="${thumbHash}" origmd5="${pngHash}" thumbmd5="${thumbHash}"`))).variant, 'original')
+    assert.equal((await resolveLocalAttachment(runtime, make(`origmd5="${thumbHash}"`))).variant, 'thumbnail')
+    assert.equal((await resolveLocalAttachment(runtime, make(`md5="${pngHash}"`))).verification, 'indexed')
+    const old = await readMedia(runtime, f.ids[2], {representation:'image', quality:'original'})
+    assert.equal(old.data.reason, 'original_not_available')
+    assert.equal(old.content, undefined)
+  } finally { await runtime.close(); f.close() }
+})
+
+test('abandoned exports remove only their generated output and remain safe on repeated cleanup', async () => {
+  const f = await fixture(), runtime = new McpRuntime({manifest:f.manifest,stateDir:f.stateDir})
+  try {
+    const a = await readMedia(runtime, f.ids[1], { representation: 'file' })
+    const b = await readMedia(runtime, f.ids[1], { representation: 'file' })
+    a.discardExport!()
+    a.discardExport!()
+    assert.throws(() => readFileSync(a.data.local_path as string), {code:'ENOENT'})
+    assert.deepEqual(readFileSync(b.data.local_path as string), f.file)
   } finally { await runtime.close(); f.close() }
 })

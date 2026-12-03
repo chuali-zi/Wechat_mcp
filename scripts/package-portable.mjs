@@ -92,7 +92,7 @@ try {
   await copyFile(join(root, 'scripts/migrate-config.mjs'), join(out, 'scripts/migrate-config.mjs'))
   for (const file of ['LICENSE', 'README.md']) await copyFile(join(root, file), join(out, file))
   await mkdir(join(out, 'docs'))
-  for (const name of ['portable.md', 'sqlite-schema.md', 'local-writes.md', 'benchmarks.md', 'hot-reload-bench.md', 'compatibility.md']) {
+  for (const name of ['portable.md', 'sqlite-schema.md', 'local-writes.md', 'media.md', 'media-bench.md', 'benchmarks.md', 'hot-reload-bench.md', 'compatibility.md']) {
     await copyFile(join(root, 'docs', name), join(out, 'docs', name))
   }
   await cp(join(root, 'docs/licenses'), join(out, 'docs/licenses'), { recursive: true })

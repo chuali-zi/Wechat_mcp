@@ -1,8 +1,16 @@
-# WeChat MCP 2.0.1
+# WeChat MCP 2.0.2
 
 通过 MCP stdio 查询本机**明确授权、已准备好的 SQLite 副本**。微信和 QQ NT 读者运行在 Node.js 24 内，使用内置 SQLite。源文件只读。标签和笔记保存在产品自己的数据库，批量编辑仅作用于显式导出的隔离副本。
 
-## 2.0.1 的使用变化
+## 2.0.2 的图片与文件查询
+
+- **找人发过的资料。** 可以问「上周项目群里，小陈发的文件中，哪些名字含‘报价’、后缀是 PDF？」。结果保留来源消息，可继续问「把第二份文件前后各三条发言给我」。
+- **先看预览，再取原图。** 可以问「预览昨天私聊里那张图，告诉我有没有能确认的原图」。只有缩略图时会说明；拿到已确认的原图时可以逐字节导出。普通图片记录可能只标记了一个版本。
+- **查文件正文。** 可以问「在刚才列出的 TXT、CSV 里找‘交付日期’，给我文件名、首处摘录和来源消息」。工具区分有命中、已查无命中和无法读取。图片预览、原件和文本都使用本地已授权的资源。
+
+文件格式、准备资源的方法和各项限制见[图片与文件使用指南](docs/media.md)。实测条件和结果见[附件查询基准](docs/media-bench.md)。
+
+## 2.0.1 的热加载
 
 - **换一批聊天记录，接着查。** 把新准备的 SQLite 副本加入原清单，再次查找会话或读取消息即可使用新数据，当前客户端保持连接。也可以要求客户端「立即刷新数据源」，查看清单增删和变更的条目数，以及各个源当前是否可读。
 - **更新群名，按新名称搜索。** 修改 QQ 的本地名称覆盖或提供新的群资料副本后，再次找群即可看到新名称。消息库保持原样时，服务会复用已有的消息统计。
@@ -56,7 +64,7 @@ node build/mcp/server.cjs --manifest /path/to/prepared/sources.json --print-conf
 | 微信阅读 | 从 `get_status`、`find_chats` 开始，再用 `get_group_members`、`get_chat_overview`、`read_messages`、`search_messages`、`get_message_context`。群的 `first_seen_at` 表示最早观察到的本地消息。 |
 | 微信统计 | `get_chat_statistics` 在显式会话、时区和日期范围内统计收发、类型、发送者、文本字符、首末时间及年/月/日/小时/星期分布。一次最多 5 个会话和 100,000 条消息。 |
 | 长文和导出 | `read_conversation` 生成短引用，`get_conversation_context` 回查。使用 `export_messages` 或 `export_conversation` 连续写入 JSONL、文本和带完成状态的 manifest。 |
-| 附件 | `list_attachments`、`get_media`、`get_attachment` 关联消息中的 MD5 与可选 `role: "assets"` 的 `prepared_asset(md5,mime_type,content)` 表。读取内容时核对字节摘要。支持明文文件、图片预览及 HEIC 转换。 |
+| 图片和文件 | `list_attachments` 按会话、日期、发送人、类别、名称及后缀找资料。`get_media` 查看资源状态、图片预览或 UTF-8 正文；`get_attachment` 导出文件；`search_attachment_text` 在选定的文本附件中找关键词。 |
 | QQ NT | `qq_get_status`、`qq_find_chats`、`qq_read_messages`、`qq_search_messages` 支持群和私聊、本地文本、范围/发送者/类型筛选及分页。混合 protobuf 元素会报告解析状态和遗漏。 |
 | 笔记与隔离副本 | `write_note_set`、`write_note_list` 保存和查询标签、笔记。选定数据库、表、列和 rowid 后，用 `write_copy_export` 生成独立 SQLite，依次使用 `write_copy_read / preview / apply / rollback` 核对、预演、提交和撤销。见[参数与回滚示例](docs/local-writes.md)。 |
 

@@ -125,6 +125,16 @@ function* rowsIn(shard: Shard, owner: string, args: Row, exact?: Record<string, 
   for (const [key, expression] of [['beginTimestamp', 'm.create_time >= ?'], ['endTimestamp', 'm.create_time <= ?']]) {
     if (args[key] != null && (args[key] !== 0 || args.boundedRange)) { filters.push(expression); values.push(args[key]) }
   }
+  // The high bits carry subtypes. Keep app messages for XML classification (file,
+  // link, quote, etc.) and stickers alongside pictures, as normalizeMessage does.
+  if (args.attachmentKind) {
+    const candidates = args.attachmentKind === 'image' ? [3, 47]
+      : args.attachmentKind === 'file' ? [49] : [3, 47, 49]
+    // Some prepared schemas store 64-bit decimal codes as TEXT. SQLite's
+    // integer coercion can saturate them; let the BigInt classifier handle those.
+    filters.push("(typeof(m.local_type) <> 'integer' OR (m.local_type & 65535) IN (" + candidates.map(() => '?').join(',') + '))')
+    values.push(...candidates)
+  }
   if (args.afterPosition) {
     filters.push('(m.create_time, ' + sequence + ', m.local_id, ?) ' + (args.ascending ? '>' : '<') + ' (?, ?, ?, ?)')
     values.push(source.id, ...args.afterPosition)

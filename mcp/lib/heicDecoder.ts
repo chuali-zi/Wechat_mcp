@@ -2,11 +2,11 @@ import { join } from 'path'
 import { Worker } from 'worker_threads'
 
 export function isHeic(data: Buffer): boolean {
-  if (data.length < 16 || data.toString('ascii', 4, 8) !== 'ftyp') return false
+  if (data.length < 16 || data.toString('latin1', 4, 8) !== 'ftyp') return false
   const end = Math.min(data.length, data.readUInt32BE(0))
   for (let offset = 8; offset + 4 <= end; offset += 4) {
     if (offset === 12) continue // minor version, not a compatible brand
-    if (['heic', 'heix', 'hevc', 'hevx'].includes(data.toString('ascii', offset, offset + 4))) return true
+    if (['heic', 'heix', 'hevc', 'hevx'].includes(data.toString('latin1', offset, offset + 4))) return true
   }
   return false
 }

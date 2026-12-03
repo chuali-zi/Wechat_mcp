@@ -13,7 +13,7 @@ import { ConversationTools, conversationRef } from '../mcp/conversation'
 
 test('MCP publishes the reading tools and bulk export with closed input objects', () => {
   assert.deepEqual(TOOL_DEFINITIONS.map(tool => tool.name), [
-    'get_status', 'get_group_members', 'find_chats', 'get_chat_overview', 'read_messages', 'search_messages', 'get_message_context', 'get_attachment', 'list_attachments', 'get_media', 'export_messages',
+    'get_status', 'get_group_members', 'find_chats', 'get_chat_overview', 'read_messages', 'search_messages', 'get_message_context', 'get_attachment', 'list_attachments', 'get_media', 'search_attachment_text', 'export_messages',
     'read_conversation', 'export_conversation', 'get_conversation_context',
   ])
   for (const tool of TOOL_DEFINITIONS) {
@@ -532,6 +532,75 @@ test('attachment listing filters group messages, paginates, replays and invalida
   assert.equal((hits.data.hits as any[])[0].attachment.downloaded, false)
   runtime.getFreshness = async () => ({ ...fresh, revision_start: 2, revision_end: 2, snapshot_id: 'changed' })
   await assert.rejects(() => listAttachments(runtime as any, { cursor }), { code: 'CURSOR_STALE' })
+})
+
+test('attachment search keeps sparse, literal filename and sender matches across empty pages', async () => {
+  const runtime = new FakeRuntime()
+  const session = 'synthetic-private', range = { start: '2026-01-01T00:00:00Z', end: '2027-01-01T00:00:00Z' }
+  const link = '<appmsg><type>5</type><title>Café [v1].tar.gz</title></appmsg>'
+  const makeFile = (n: number, name: string, ext: string, sender = 'synthetic-sender') =>
+    row(session, n, '<appmsg><type>6</type><title>' + name + '</title><fileext>' + ext + '</fileext></appmsg>',
+      { local_type: 49, sender_username: sender })
+  runtime.rows[session] = Array.from({ length: 2050 }, (_, i) => row(session, i, link, { local_type: 49 }))
+  runtime.rows[session].push(
+    makeFile(2050, 'Café [v1].TAR.GZ', 'zip'),
+    makeFile(2051, 'CAFÉ [v1].tar.gz', 'gz', 'another-sender'),
+    makeFile(2052, 'Cafe\u0301 [v1].txt', 'tar.gz'),
+    makeFile(2053, 'CAFÉ [v1]', 'tar.gz'),
+  )
+  const { listAttachments } = await import('../mcp/query')
+  const args = { chat_id: chatId(scope, session), range, name: 'cafe\u0301 [v1]', extension: '.Tar.Gz',
+    kind: 'file', sender_ids: [personId(scope, 'synthetic-sender')], limit: 1 }
+  const first = await listAttachments(runtime as any, args)
+  assert.equal(first.coverage!.returned_count, 0)
+  assert.equal(first.coverage!.scan_complete, false)
+  const second = await listAttachments(runtime as any, { cursor: first.coverage!.next_cursor })
+  const last = await listAttachments(runtime as any, { cursor: second.coverage!.next_cursor })
+  assert.deepEqual([second, last].flatMap(page => (page.data.messages as any[]).map(m => m.attachment.name)), ['Café [v1].TAR.GZ', 'CAFÉ [v1]'])
+  assert.equal(last.coverage!.unresolved_content.by_type['file:not_downloaded'], 2)
+  assert.equal(last.coverage!.scan_complete, true)
+  await assert.rejects(listAttachments(runtime as any, { ...args, extension: '../gz' }), { code: 'INVALID_ARGUMENT' })
+})
+
+test('attachment byte budgets keep complete filenames and never emit repeated empty continuations', async () => {
+  const runtime = new FakeRuntime(), session = 'files@chatroom'
+  runtime.rows[session] = Array.from({ length: 9 }, (_, i) => row(session, i,
+    '<appmsg><type>6</type><title>' + 'a'.repeat(130) + i + '.pdf</title></appmsg>', { local_type: 49 }))
+  const { listAttachments } = await import('../mcp/query')
+  const args = { chat_id: chatId(scope, session), range: fixedRange, limit: 20, max_chars: 5500 }
+  let page = await listAttachments(runtime as any, args)
+  const ids: string[] = []
+  for (;;) {
+    const messages = page.data.messages as any[]
+    assert.ok(messages.length)
+    assert.ok(messages.every(m => m.text_complete && m.text === m.attachment.name))
+    assert.ok(Array.from(JSON.stringify(page)).length <= args.max_chars)
+    ids.push(...messages.map(m => m.id))
+    if (!page.coverage?.next_cursor) break
+    assert.equal(page.coverage?.scan_complete, false)
+    page = await listAttachments(runtime as any, { cursor: page.coverage.next_cursor })
+  }
+  assert.equal(ids.length, 9)
+  assert.equal(new Set(ids).size, 9)
+  await assert.rejects(listAttachments(runtime as any, { ...args, max_chars: 1100 }), { code: 'OUTPUT_BUDGET_TOO_SMALL' })
+})
+
+test('attachment search merges a selection of group and private chats in time order', async () => {
+  const runtime = new FakeRuntime(), privateChat = 'media-peer', group = 'media@chatroom'
+  const picture = (chat: string, time: number) => row(chat, time, '<img/>', { local_type: 3 })
+  runtime.rows[privateChat] = [picture(privateChat, 2)]
+  runtime.rows[group] = [picture(group, 1), picture(group, 3)]
+  const { listAttachments } = await import('../mcp/query')
+  const chats = [chatId(scope, privateChat), chatId(scope, group)]
+  const args = { chat_ids: chats, kind: 'image', range: fixedRange, direction: 'desc', limit: 2 }
+  const first = await listAttachments(runtime as any, args)
+  const next = await listAttachments(runtime as any, { cursor: first.coverage!.next_cursor })
+  const results = [first, next].flatMap(page => page.data.messages as any[])
+  assert.deepEqual(results.map(m => m.chat_id), [chats[1], chats[0], chats[1]])
+  assert.deepEqual(results.map(m => m.sent_at), results.map(m => m.sent_at).sort().reverse())
+  await assert.rejects(listAttachments(runtime as any, { ...args, chat_id: chats[0] }), { code: 'INVALID_ARGUMENT' })
+  await assert.rejects(listAttachments(runtime as any, { ...args, chat_ids: [chats[0], chats[0]] }), { code: 'INVALID_ARGUMENT' })
+  await assert.rejects(listAttachments(runtime as any, {}), { code: 'INVALID_ARGUMENT' })
 })
 
 test('concurrent continuation requests advance the underlying iterator once', async () => {
