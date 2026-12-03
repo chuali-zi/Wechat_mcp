@@ -1,207 +1,149 @@
-import type { NormalizedMessage } from '../shared/chat/normalize'
-import { createHash, randomUUID } from 'crypto'
-import { accountRoot, confinedFile, locateAttachment } from './attachments'
-import { readFile, stat, mkdir, writeFile, rename, rm } from 'fs/promises'
-import { join } from 'path'
+import { createHash } from 'node:crypto'
+import { closeSync, mkdtempSync, openSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs'
+import { join, resolve } from 'node:path'
 import sharp from 'sharp'
 import { decodeMessageId } from '../shared/chat/ids'
-import { mapRowsToMessagesLite } from '../shared/chat/decode'
-import { normalizeMessage } from '../shared/chat/normalize'
-import { decryptDatV3, decryptDatV4, datVersion } from '../shared/chat/imageDecrypt'
-import { wxgfToJpeg } from './wxgf'
+import { normalizeMessage, type NormalizedMessage } from '../shared/chat/normalize'
+import type { Catalog } from './prepared/catalog'
+import { ensurePrivateDirectory } from './prepared/writes'
 import { heicToJpeg, isHeic } from './lib/heicDecoder'
 
-type Locator = ReturnType<typeof decodeMessageId>
 type Runtime = {
-  options?: { userData: string }
-  ensureConnected(signal?: AbortSignal): Promise<{ accountId: string; accountScope: string; dataDir: string; mode: string; capturedAt?: string | null; snapshotId?: string | null }>
-  call(method: string, payload?: Record<string, unknown>, signal?: AbortSignal, timeoutMs?: number): Promise<any>
-  resourcesPath?: string
+  catalog?: Catalog; accountId?: string; options?: { stateDir: string }
+  ensureConnected(signal?: AbortSignal): Promise<{ accountId: string; accountScope: string }>
+  call(method: string, payload?: Record<string, unknown>, signal?: AbortSignal): Promise<any>
 }
 type Args = { representation?: 'metadata' | 'image' | 'text' | 'file'; quality?: 'preview' | 'original' }
 type ImageBlock = { type: 'image'; data: string; mimeType: string }
 type MediaResult = { data: Record<string, unknown>; content?: ImageBlock[] }
-
-const b64 = (data: Buffer): string => data.toString('base64')
-const asRecord = (value: unknown): Record<string, any> => value && typeof value === 'object' ? value as Record<string, any> : {}
-const imageMd5 = (source: string): string | undefined => {
-  const m = /(?:md5|imgmd5|origmd5)\s*=\s*["']?([a-f\d]{32})/i.exec(source) || /<md5>([a-f\d]{32})<\/md5>/i.exec(source)
-  return m?.[1]?.toLowerCase()
+type Asset = { id: string; revision: string; md5: string; mime: string; size: number }
+const maxBytes = 64 * 1024 * 1024
+const maxPixels = 32_000_000
+const suffixes: Record<string, string> = {
+  'application/pdf': 'pdf', 'text/plain': 'txt', 'text/csv': 'csv', 'application/zip': 'zip',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': 'xlsx',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'docx',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation': 'pptx',
+  'image/jpeg': 'jpg', 'image/png': 'png', 'image/gif': 'gif', 'image/webp': 'webp', 'image/bmp': 'bmp',
 }
 
-function result(messageId: string, kind: string, availability: string, reason?: string, representation: string = 'metadata'): MediaResult {
-  return { data: { message_id: messageId, kind, availability, representation, source: 'local', ...(reason && { reason }) } }
-}
-
-async function getRow(runtime: Runtime, locator: Locator, signal?: AbortSignal): Promise<Record<string, any> | null> {
-  const response = await runtime.call('getMessageByLocator', { sessionId: locator.sessionId, locator: locator.locator }, signal)
-  if (response?.success === false) return null
-  if (response?.message === null || response?.row === null || response?.data?.message === null || response?.data?.row === null) return null
-  const data = asRecord(response?.data ?? response)
-  const candidate = data.row ?? data.message ?? (typeof data.server_id === 'string' || typeof data.local_id === 'string' ? data : null)
-  return candidate && typeof candidate === 'object' && Object.keys(candidate).length ? candidate : null
-}
-
-function findPath(value: unknown): string | undefined {
-  const data = asRecord(value)
-  for (const field of ['path', 'full_path', 'file_path', 'filePath', 'local_path', 'localPath', 'image_path', 'imagePath']) {
-    const candidate = data[field]
-    if (typeof candidate === 'string' && candidate.trim()) return candidate
+function fail(code: string): never { throw Object.assign(new Error(code), { code }) }
+function cancelled(signal?: AbortSignal) { if (signal?.aborted) fail('CANCELLED') }
+function assetFor(runtime: Pick<Runtime, 'catalog' | 'accountId'>, normalized: NormalizedMessage) {
+  const { catalog } = runtime, md5 = normalized.attachment?.md5
+  if (!catalog || !md5 || !/^[a-f0-9]{32}$/.test(md5)) return
+  for (const src of catalog.list('wechat')) {
+    if (src.role !== 'assets' || (src.account && src.account !== runtime.accountId)) continue
+    try {
+      if (!catalog.schema(src.id).profiles.includes('product.assets')) continue
+      const revision = catalog.revision(src.id)
+      const row = catalog.open(src.id).prepare(`SELECT length(content) n, substr(mime_type,1,127) mime
+        FROM main.prepared_asset WHERE md5=? AND typeof(content)='blob' LIMIT 1`).get(md5)
+      if (row) return { id: src.id, revision, md5, size: Number(row.n),
+        mime: typeof row.mime === 'string' && /^[a-z0-9.+-]+\/[a-z0-9.+-]+$/i.test(row.mime) ? row.mime.toLowerCase() : 'application/octet-stream' }
+    } catch {
+      // Other authorized sources may contain the same asset. Catalog diagnostics identify unreadable files.
+    }
   }
-  return undefined
 }
-
-async function resolveHardlink(runtime: Runtime, md5: string, accountDir: string, signal?: AbortSignal): Promise<any | null> {
+function bytesFor(catalog: Catalog, asset: Asset): Buffer | undefined {
+  if (asset.size > maxBytes || asset.size < 0) return
   try {
-    return await runtime.call('resolveImageHardlink', { md5, accountDir }, signal)
-  } catch (caught) {
-    const error = caught as Error & { code?: string }
-    if (error.code === 'CANCELLED' || error.code === 'PROFILE_LOCKED' || error.code === 'PROFILE_CONFIG_INVALID') throw caught
-    if (/尚未下载到本机|没有图片附件索引|image.*not.*download/i.test(error.message)) return null
-    throw caught
-  }
+    if (catalog.revision(asset.id) !== asset.revision) return
+    const row = catalog.open(asset.id).prepare(`SELECT content FROM main.prepared_asset
+      WHERE md5=? AND typeof(content)='blob' AND length(content)=? AND length(content)<=? LIMIT 1`).get(asset.md5, asset.size, maxBytes)
+    if (!(row?.content instanceof Uint8Array) || catalog.revision(asset.id) !== asset.revision) return
+    const bytes = Buffer.from(row.content.buffer, row.content.byteOffset, row.content.byteLength)
+    return createHash('md5').update(bytes).digest('hex') === asset.md5 ? bytes : undefined
+  } catch { return }
 }
 
-async function imageData(runtime: Runtime, body: string, accountDir: string, signal?: AbortSignal, resolvedPath?: string): Promise<{ buffer: Buffer; mime: string; transformed: boolean } | { availability: string; reason: string }> {
-  const md5 = imageMd5(body)
-  if (!md5) return { availability: 'not_downloaded', reason: 'image_locator_missing' }
-  const linkResponse = resolvedPath ? null : await resolveHardlink(runtime, md5, accountDir, signal)
-  const filePath = resolvedPath || findPath(linkResponse?.data ?? linkResponse)
-  if (!filePath) return { availability: 'not_downloaded', reason: 'local_image_missing' }
-  const fileStat = await stat(filePath).catch(() => null)
-  if (!fileStat?.isFile()) return { availability: 'not_downloaded', reason: 'local_image_missing' }
-  if (fileStat.size > 64 * 1024 * 1024) return { availability: 'too_large', reason: 'source_exceeds_processing_limit' }
-  let data: Buffer = await readFile(filePath)
-  if (!/\.(?:jpe?g|png|gif|webp|bmp|heic|heif)$/i.test(filePath)) {
-    const version = datVersion(data)
-    let xorKey = 0
-    let aesKey = ''
-    if (version === 2) {
-      let response: any
-      try { response = await runtime.call('getCachedImageKeys', { accountDir }, signal) } catch (error: any) {
-        if (error.code === 'IMAGE_KEY_REQUIRED') return { availability: 'key_required', reason: 'IMAGE_KEY_REQUIRED' }
-        throw error
-      }
-      const keys = asRecord(response?.data ?? response)
-      if (response?.success === false || keys.verified === false || (keys.xorKey ?? keys.xor_key) == null) return { availability: 'key_required', reason: 'IMAGE_KEY_REQUIRED' }
-      xorKey = Number(keys.xorKey ?? keys.xor_key)
-      aesKey = String(keys.aesKey ?? keys.aes_key ?? '')
-    }
-    let decoded: Buffer | undefined
+export async function resolveLocalAttachment(runtime: Pick<Runtime, 'catalog' | 'accountId'>,
+  message: NormalizedMessage, signal?: AbortSignal) {
+  cancelled(signal)
+  const available = !!assetFor(runtime, message)
+  return { available, variant: available ? 'standard' : 'unknown' }
+}
+function exportFile(runtime: Runtime, bytes: Buffer, mime: string) {
+  if (!runtime.options?.stateDir || !runtime.catalog) fail('MEDIA_EXPORT_UNAVAILABLE')
+  try {
+    const root = resolve(runtime.options.stateDir, 'media-cache')
+    runtime.catalog.assertOutsideSources(root)
+    ensurePrivateDirectory(root)
+    const destination = mkdtempSync(join(root, 'asset-'))
+    // Never derive a path from a title, filename, MIME subtype or other message field.
+    const target = join(destination, 'attachment.' + (suffixes[mime] || 'bin'))
+    let created = false
     try {
-      if (version === 1 || version === 2) {
-        const key = version === 1 ? Buffer.from('cfcd208495d565ef', 'ascii') : Buffer.from(aesKey, 'ascii').subarray(0, 16)
-        if (version === 1 && data.readUInt32LE(10) === 1) return { availability: 'decode_failed', reason: 'xor_key_unverified' }
-        if (version === 1 && data.readUInt32LE(10) >= 2) {
-          const tails = [[0xff, 0xd9], [0x60, 0x82], [0, 0x3b]]
-          const tail = tails.find(([a, b]) => (data[data.length - 2] ^ a) === (data[data.length - 1] ^ b))
-          if (!tail) return { availability: 'decode_failed', reason: 'xor_key_unverified' }
-          xorKey = data[data.length - 2] ^ tail[0]
-        }
-        decoded = decryptDatV4(data, xorKey, key)
-      } else {
-        for (const magic of [Buffer.from([255,216,255]), Buffer.from('89504e470d0a1a0a', 'hex'), Buffer.from('GIF8'), Buffer.from('RIFF'), Buffer.from('BM')]) {
-          const key = data[0] ^ magic[0]
-          if (magic.every((byte, index) => (data[index] ^ key) === byte)) { decoded = decryptDatV3(data, key); break }
-        }
-      }
-    } catch { return { availability: 'decode_failed', reason: 'image_decryption_failed' } }
-    if (!decoded) return { availability: 'decode_failed', reason: 'unsupported_image_data' }
-    data = decoded
-  }
-  let transformed = false
-  if (data.subarray(0, 4).toString('ascii') === 'wxgf') {
-    try { data = await wxgfToJpeg(data, runtime.resourcesPath, signal); transformed = true }
-    catch (error) { if (signal?.aborted) throw error; return { availability: 'decode_failed', reason: 'wxgf_conversion_failed' } }
-  }
-  let mime = data.subarray(0, 3).toString('hex') === 'ffd8ff' ? 'image/jpeg'
-    : data.toString('ascii', 1, 4) === 'PNG' ? 'image/png'
-      : data.toString('ascii', 8, 12) === 'WEBP' ? 'image/webp' : data.toString('ascii', 0, 3) === 'GIF' ? 'image/gif' : data.toString('ascii', 0, 2) === 'BM' ? 'image/bmp' : isHeic(data) ? 'image/heic' : ''
-  if (!mime) return { availability: 'decode_failed', reason: 'unsupported_image_data' }
-  if (isHeic(data)) {
-    try {
-      const workerPath = runtime.resourcesPath ? join(runtime.resourcesPath, 'mcp', 'heicDecodeWorker.cjs') : undefined
-      data = await heicToJpeg(data, { workerPath, signal })
-      mime = 'image/jpeg'
-      transformed = true
-    } catch (caught) {
-      const error = caught as Error & { code?: string }
-      if (signal?.aborted || error.code === 'CANCELLED') throw caught
-      return { availability: 'decode_failed', reason: 'heic_conversion_failed' }
+      const fd = openSync(target, 'wx', 0o600)
+      created = true
+      try { writeFileSync(fd, bytes) } finally { closeSync(fd) }
+      return target
+    } catch (error) {
+      if (created) unlinkSync(target)
+      rmdirSync(destination)
+      throw error
     }
-  }
-  return { buffer: data, mime, transformed }
+  } catch { return fail('MEDIA_EXPORT_UNAVAILABLE') }
 }
-
-export async function resolveLocalAttachment(runtime: Runtime, normalized: NormalizedMessage, sessionId: string, accountDir: string, signal?: AbortSignal) {
-  accountDir = accountRoot(accountDir)
-  let filePath: string | undefined
-  if (normalized.type === 'image' && normalized.attachment?.md5) {
-    const link = await resolveHardlink(runtime, normalized.attachment!.md5!, accountDir, signal)
-    const candidate = findPath(link?.data ?? link)
-    if (candidate) filePath = await confinedFile(accountDir, candidate)
-  }
-  if (!filePath && normalized.attachment && ['image', 'file'].includes(normalized.type)) filePath = await locateAttachment(accountDir, normalized.attachment, sessionId, normalized.sent_at, signal)
-  const variant = filePath ? (/_t\.dat$/i.test(filePath) ? 'thumbnail' : /_h\.dat$/i.test(filePath) ? 'original' : 'standard') : 'unknown'
-  return { filePath, variant }
+function imageMime(bytes: Buffer) {
+  if (bytes.subarray(0, 3).equals(Buffer.from([255, 216, 255]))) return 'image/jpeg'
+  if (bytes.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))) return 'image/png'
+  if (/^GIF8[79]a$/.test(bytes.toString('ascii', 0, 6))) return 'image/gif'
+  if (bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WEBP') return 'image/webp'
+  if (bytes.toString('ascii', 0, 2) === 'BM') return 'image/bmp'
+  return isHeic(bytes) ? 'image/heic' : undefined
 }
-
 export async function readMedia(runtime: Runtime, messageId: string, args: Args = {}, signal?: AbortSignal): Promise<MediaResult> {
-  const representation = args.representation ?? 'metadata'
+  cancelled(signal)
+  const representation = args.representation || 'metadata'
   const connected = await runtime.ensureConnected(signal)
-  let locator: Locator
-  try { locator = decodeMessageId(messageId, connected.accountScope) } catch {
-    return result(messageId, 'other', 'unsupported', 'invalid_message_id', representation)
+  const base = { message_id: messageId, representation, source: 'prepared_sqlite' }
+  const unavailable = (kind: string, availability: string, reason: string) => ({ data: { ...base, kind, availability, reason } })
+  let locator: ReturnType<typeof decodeMessageId>
+  try { locator = decodeMessageId(messageId, connected.accountScope) }
+  catch { return unavailable('other', 'unsupported', 'invalid_message_id') }
+  const reply = await runtime.call('getMessageByLocator', { sessionId: locator.sessionId, locator: locator.locator }, signal)
+  const row = reply?.message ?? reply?.row ?? reply?.data?.message ?? reply?.data?.row
+  if (!row || reply?.success === false) return unavailable('other', 'unsupported', 'message_not_found')
+  const message = normalizeMessage(row, { accountId: connected.accountId, accountScope: connected.accountScope, sessionId: locator.sessionId })
+  const kind = message.type
+  if (representation === 'text') return unavailable(kind, 'unsupported', kind === 'voice' ? 'no_verified_transcript_available' : 'no_verified_text_representation')
+  if (kind !== 'image' && kind !== 'file') return unavailable(kind, 'unsupported', 'unsupported_format')
+  cancelled(signal)
+  const asset = assetFor(runtime, message)
+  const metadata = { ...message.attachment, ...base, kind, downloaded: !!asset, availability: asset ? 'available' : 'not_downloaded',
+    variant: asset ? 'standard' : 'unknown', ...(asset && { size: asset.size, mime_type: asset.mime }) }
+  if (!asset) return { data: { ...metadata, reason: 'prepared_asset_missing' } }
+  if (representation === 'metadata') return { data: { ...metadata, verification: 'indexed' } }
+  if (kind === 'file' && representation !== 'file') return unavailable(kind, 'unsupported', 'unsupported_format')
+  if (asset.size > maxBytes) return unavailable(kind, 'too_large', 'source_exceeds_processing_limit')
+  let bytes = bytesFor(runtime.catalog!, asset)
+  if (!bytes) return unavailable(kind, 'unavailable', 'asset_integrity_check_failed')
+  if (kind === 'file') return { data: { ...metadata, verification: 'md5', local_path: exportFile(runtime, bytes, asset.mime) } }
+  let mime = imageMime(bytes)
+  if (!mime) return unavailable(kind, 'decode_failed', 'unsupported_image_data')
+  let transformed = false
+  if (mime === 'image/heic') {
+    try { bytes = await heicToJpeg(bytes, { signal }); mime = 'image/jpeg'; transformed = true }
+    catch { cancelled(signal); return unavailable(kind, 'decode_failed', 'heic_conversion_failed') }
   }
-  const row = await getRow(runtime, locator, signal)
-  if (!row) return result(messageId, 'other', 'unsupported', 'message_not_found', representation)
-  const normalized = normalizeMessage(row, { accountId: connected.accountId, accountScope: connected.accountScope, sessionId: locator.sessionId })
-  const body = String(mapRowsToMessagesLite([row], connected.accountId)[0]?.content ?? row.message_content ?? row.compress_content ?? '')
-  const kind = normalized.type
-  if (representation === 'text') return { data: { message_id: messageId, kind, availability: 'unsupported', representation, source: 'local', reason: kind === 'voice' ? 'no_verified_transcript_available' : 'no_verified_text_representation' } }
-  const accountDir = accountRoot(String(row._account_dir ?? row.account_dir ?? connected.dataDir))
-  const { filePath, variant } = await resolveLocalAttachment(runtime, normalized, locator.sessionId, accountDir, signal)
-  const metadata = { ...normalized.attachment, message_id: messageId, kind, availability: filePath ? 'available' : 'not_downloaded', downloaded: !!filePath, variant, representation, source: 'local' }
-  if (!['image', 'file'].includes(kind)) return result(messageId, kind, 'unsupported', 'unsupported_format', representation)
-  if (representation === 'metadata') return { data: metadata }
-  if (!filePath) return { data: { ...metadata, reason: 'local_attachment_missing_or_unverified' } }
-  if (kind === 'file') {
-    if (representation !== 'file') return result(messageId, kind, 'unsupported', 'unsupported_format', representation)
-    return { data: { ...metadata, local_path: filePath, size: (await stat(filePath)).size } }
-  }
-  const decoded = await imageData(runtime, body, accountDir, signal, filePath)
-  if ('availability' in decoded) return result(messageId, kind, decoded.availability, decoded.reason, representation)
-  if (representation === 'file') {
-    try { await sharp(decoded.buffer).metadata() } catch { return result(messageId, kind, 'decode_failed', 'unsupported_image_data', representation) }
-    if (!runtime.options?.userData) throw new Error('App data directory required')
-    const directory = join(runtime.options.userData, 'media-cache', connected.accountScope)
-    await mkdir(directory, { recursive: true })
-    const extension = decoded.mime.split('/')[1].replace('jpeg', 'jpg')
-    const path = join(directory, `${createHash('sha256').update(decoded.buffer).digest('hex')}.${extension}`)
-    const temporary = `${path}.${randomUUID()}.tmp`
-    await writeFile(temporary, decoded.buffer, { flag: 'wx', mode: 0o600 })
-    try { await rename(temporary, path) } finally { await rm(temporary, { force: true }) }
-    return { data: { ...metadata, local_path: path, mime_type: decoded.mime, size: decoded.buffer.length, transformed: decoded.transformed } }
-  }
-  const quality = args.quality ?? 'preview'
-  let buffer = decoded.buffer
-  let width: number | undefined
-  let height: number | undefined
-  let transformed = decoded.transformed
+  const quality = args.quality || 'preview'
+  let width: number, height: number
   try {
-    const meta = await sharp(buffer).metadata()
-    width = meta.width; height = meta.height
-    if (quality === 'preview') {
-      buffer = await sharp(buffer).rotate().resize({ width: 1600, height: 1600, fit: 'inside', withoutEnlargement: true }).jpeg({ quality: 82 }).toBuffer()
-      transformed = true
-      const previewMeta = await sharp(buffer).metadata(); width = previewMeta.width; height = previewMeta.height
+    const image = sharp(bytes, { limitInputPixels: maxPixels })
+    const info = await image.metadata()
+    width = info.width; height = info.height
+    if (!width || !height || width * height > maxPixels) return unavailable(kind, 'too_large', 'image_exceeds_pixel_limit')
+    if (representation === 'image' && quality === 'preview') {
+      const output = await image.rotate().resize({ width: 1600, height: 1600, fit: 'inside', withoutEnlargement: true })
+        .jpeg({ quality: 82 }).toBuffer({ resolveWithObject: true })
+      bytes = output.data; width = output.info.width; height = output.info.height; mime = 'image/jpeg'; transformed = true
     }
-  } catch { return result(messageId, kind, 'decode_failed', 'image_decode_failed', representation) }
-  const maxBytes = quality === 'preview' ? 4 * 1024 * 1024 : 10 * 1024 * 1024
-  if (buffer.length > maxBytes) return { data: { message_id: messageId, kind, availability: 'too_large', representation, quality, mime_type: decoded.mime, width, height, transformed, source: 'local', reason: 'image_exceeds_output_budget' } }
-  const mime = quality === 'preview' ? 'image/jpeg' : decoded.mime
-  return {
-    data: { ...metadata, message_id: messageId, kind, availability: 'available', representation, quality, mime_type: mime, width, height, transformed, source: 'local' },
-    content: [{ type: 'image', data: b64(buffer), mimeType: mime }]
-  }
+  } catch { return unavailable(kind, 'decode_failed', 'image_decode_failed') }
+  cancelled(signal)
+  const data = { ...metadata, verification: 'md5', size: bytes.length, mime_type: mime, transformed, width, height }
+  if (representation === 'file') return { data: { ...data, local_path: exportFile(runtime, bytes, mime) } }
+  if (bytes.length > (quality === 'preview' ? 4 : 10) * 1024 * 1024) return unavailable(kind, 'too_large', 'image_exceeds_output_budget')
+  return { data: { ...data, quality }, content: [{ type: 'image', mimeType: mime, data: bytes.toString('base64') }] }
 }

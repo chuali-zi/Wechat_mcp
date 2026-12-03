@@ -1,35 +1,69 @@
-﻿# 本地微信 + QQ MCP
+# WeChat MCP 2.0
 
-本项目提供本地 stdio MCP 服务，读取已准备的微信和 QQ NT 本机聊天记录及微信附件；不发送消息、不提供 HTTP 服务。QQ 支持文本读取，尚未解析的媒体和内容会标明局限。服务读取本机配置和数据库；导出和媒体解码会在本机生成输出或缓存。首次读取前需要准备兼容的账号配置及密钥，服务不会自动提取密钥。
+通过 MCP stdio 查询本机**明确授权、已准备好的 SQLite 副本**。微信和 QQ NT 读者运行在 Node.js 24 内，使用内置 SQLite。源文件只读。标签和笔记保存在产品自己的数据库，批量编辑仅作用于显式导出的隔离副本。
 
-## 安装与运行（Windows）
+## 启动
 
-需要 Node.js 22+、Python 虚拟环境及对应的微信/QQ 本机数据和密钥。项目保留默认数据目录 `%APPDATA%\WeFlow-full`，包括微信配置、backend 状态和 `qq-config.json`；升级前备份这些本地数据。现有客户端配置和 `weflow-mcp.cmd` 路径继续有效。
+Windows x64 和 Linux x64（glibc）可构建内含 Node 和图像组件的便携包。解压到本机，按下文准备清单。安装、从旧版迁移、回退和打包命令见[便携发行说明](docs/portable.md)。
 
-```powershell
-py -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r python\requirements.txt
-npm install
+从本分支源码启动需要 Node.js 24.16 或更新的 24.x 版本。构建机使用 npm。以下命令中的路径为示例。
+
+```sh
+npm ci
 npm run build:mcp
-.\weflow-mcp.cmd --ensure
+node build/mcp/server.cjs --manifest /path/to/prepared/sources.json --check
+node build/mcp/server.cjs --manifest /path/to/prepared/sources.json --print-config
 ```
 
-构建输出为 `build/mcp/server.cjs`。`weflow-mcp.cmd` 启动 stdio 服务；`--check` 做一次独立的微信连接检查，`--qq-check` 检查 QQ，`--ensure` 检查构建、Python、微信、QQ 及客户端配置，不启动常驻服务。检查成功后重新连接 MCP 客户端并调用 `get_status`。`--print-config` 可输出客户端配置；路径移动后需重新生成配置。不要把配置、数据库或密钥上传。
+把最后一条命令输出的 `wechat-mcp` 注册项加入本机 MCP 客户端，然后重连。运行服务时省略 `--check` 和 `--print-config`。Windows 源码入口为 `wechat-mcp.cmd`，便携包里的同名入口会调用随包提供的 Node。直接启动空清单也可以握手、列工具和使用本地笔记；聊天工具需要相应数据源。`--check` 和 `--ensure` 启动短时 stdio 客户端，核对工具及所列平台的可读性；`--qq-check` 只检查 QQ。
 
-QQ 配置默认在 `%APPDATA%\WeFlow-full\qq-config.json`，也可使用 `WEFLOW_QQ_CONFIG` 指定文件。配置包含数字字符串 `uin`，可选绝对路径 `db_dir`、`key_file` 和 `hmac`；密钥文件是包含 `password` 的 JSON。未指定 `db_dir` 时按本机 QQ 数据目录查找。密钥不会出现在工具参数中。可选的显式只读密钥发现工具为 `python -m qqhistory.prepare --config <配置文件> --output <新密钥文件>`，先设置 `PYTHONPATH` 为项目的 `python` 目录；它不会由 MCP 自动调用，也不会覆盖已有文件。
+## 授权清单
 
-微信工具先调用 `get_status` 和 `find_chats`，再使用 `read_messages`、`list_attachments` 和 `get_attachment` 等；QQ 使用 `qq_get_status`、`qq_find_chats`、`qq_read_messages`、`qq_search_messages`。工具返回的覆盖范围和未解析内容应纳入结果判断。`first_seen_at` 是最早本地消息时间，不是确定的建群时间或创建者证据。
+在本机创建 `sources.json`，每一项指定一个已经完整导出的、单文件可读的 SQLite。下列文件名和别名都是示例。相对路径从清单所在目录解析。需要用一致性导出产生独立副本，保留待处理 WAL 或 journal 的源需要重新准备。
 
-## 开发检查
-
-```powershell
-npm run typecheck
-npm run test:mcp
-npm run test:qq
+```json
+{
+  "version": 1,
+  "sources": [
+    {"id":"contacts","platform":"wechat","account":"demo-owner","path":"contacts.sqlite"},
+    {"id":"sessions","platform":"wechat","account":"demo-owner","path":"sessions.sqlite"},
+    {"id":"messages-0","platform":"wechat","account":"demo-owner","path":"messages-0.sqlite"},
+    {"id":"qq-messages","platform":"qq","account":"10001","path":"qq-messages.sqlite"}
+  ]
+}
 ```
 
-源码入口在 `mcp/`；`shared/` 是共享模型和启动辅助代码，`python/` 是只读数据库后端及 QQ 密钥工具，`scripts/` 包含构建、测试和启动检查。构建后客户端需重新连接。
+- `--manifest FILE` 或 `WECHAT_MCP_MANIFEST` 选择清单。修改清单后重启 MCP。已列文件的版本变化会使缓存和旧游标失效。每个源使用独立快照，跨文件的采集时间由操作者确认。
+- `--account ID` 选择微信账号。含多个账号的清单应给每个微信条目都填 `account`。精确判断“本人”时，填写与本地表中发送者相符的账号标识。单账号省略时使用通用标识 `prepared`。QQ 支持一个消息源及其可选群、资料源；数字账号标识可保留既有 QQ 工具 ID。
+- `--state-dir DIR` 或 `WECHAT_MCP_STATE_DIR` 选择独立的产品目录。默认 Windows 使用 `%LOCALAPPDATA%\wechat-mcp`，Unix 使用 `$XDG_STATE_HOME/wechat-mcp` 或 `~/.local/state/wechat-mcp`。
+- `--export-dir DIR` 指定文本导出根目录，默认是产品目录的 `exports` 子目录。`output_dir` 可选该根目录或其子目录。短引用可用此根目录下实际导出的 `references.jsonl` 在重启后恢复。
+- `--timezone IANA` 选择显示时区。输出时间范围为左闭右开；查询时先核对时区、覆盖范围、未解析内容和分页状态。
+
+清单、数据库、媒体、密钥和导出正文应留在本机。运行时不需要微信、QQ、WeFlow、Python、登录态或密钥。诊断仅输出源别名、结构与状态。聊天和导出工具会按明确请求向当前 MCP 客户端提供原文。
+
+## 工具
+
+| 场景 | 工具和用法 |
+| --- | --- |
+| 版本和结构盘点 | `list_sources` 逐文件报告结构与可用性，可选 `verify_integrity: true` 检查数据页。`inspect_schema` 枚举表、列、索引和关系。`read_table_rows` 按指定列及精确匹配条件分页读取普通 rowid 表，返回十进制行号，BLOB 和大文本仅提供大小。参见 [SQLite 结构与证据](docs/sqlite-schema.md)。 |
+| 微信阅读 | 从 `get_status`、`find_chats` 开始，再用 `get_group_members`、`get_chat_overview`、`read_messages`、`search_messages`、`get_message_context`。群的 `first_seen_at` 表示最早观察到的本地消息。 |
+| 微信统计 | `get_chat_statistics` 在显式会话、时区和日期范围内统计收发、类型、发送者、文本字符、首末时间及年/月/日/小时/星期分布。一次最多 5 个会话和 100,000 条消息。 |
+| 长文和导出 | `read_conversation` 生成短引用，`get_conversation_context` 回查。使用 `export_messages` 或 `export_conversation` 连续写入 JSONL、文本和带完成状态的 manifest。 |
+| 附件 | `list_attachments`、`get_media`、`get_attachment` 关联消息中的 MD5 与可选 `role: "assets"` 的 `prepared_asset(md5,mime_type,content)` 表。读取内容时核对字节摘要。支持明文文件、图片预览及 HEIC 转换。 |
+| QQ NT | `qq_get_status`、`qq_find_chats`、`qq_read_messages`、`qq_search_messages` 支持群和私聊、本地文本、范围/发送者/类型筛选及分页。混合 protobuf 元素会报告解析状态和遗漏。 |
+| 笔记与隔离副本 | `write_note_set`、`write_note_list` 保存和查询标签、笔记。选定数据库、表、列和 rowid 后，用 `write_copy_export` 生成独立 SQLite，依次使用 `write_copy_read / preview / apply / rollback` 核对、预演、提交和撤销。见[参数与回滚示例](docs/local-writes.md)。 |
+
+## 开发与验证
+
+```sh
+npm test
+npm run bench
+npm run package:portable -- --out release/portable
+node scripts/smoke-portable.mjs release/portable
+```
+
+测试只生成合成数据。基准报告含同轮旧版对照、首次调用、预热后的中位数/p90，以及复现命令。Windows 原生 CI 工作流可在 PR 或手动调度时运行。[性能报告](docs/benchmarks.md) · [能力迁移矩阵](docs/compatibility.md) · [Windows/Linux CI](.github/workflows/portable.yml)
 
 ## 来源与许可
 
-本项目源自 [hicccc77/WeFlow](https://github.com/hicccc77/WeFlow)；完整应用快照位于本仓库的 [weflow-app 分支](https://github.com/chuali-zi/Weflow_full/tree/weflow-app)。保留原作者署名和 [LICENSE](LICENSE)；第三方 SQLCipher 许可见 [docs/licenses/sqlcipher3.txt](docs/licenses/sqlcipher3.txt)。
+本项目的 MCP 查询层、消息模型及解码逻辑源自 hicccc77/WeFlow 和本仓库既有实现。保留原作者署名、项目许可证及历史 SQLCipher 许可说明。2.0 的发布分支与历史版本保存在同一仓库。[WeFlow](https://github.com/hicccc77/WeFlow) · [项目许可证](LICENSE) · [SQLCipher 历史许可](docs/licenses/sqlcipher3.txt)

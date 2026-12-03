@@ -92,3 +92,13 @@ weflow-web-offical
 patches/
 mmtls/
 .tmp/
+
+# Prepared snapshots and product outputs
+*.sqlite
+*.sqlite3
+*.sqlite-*
+*.db-journal
+sources.local.json
+writes-v2/
+media-cache/
+wechat-mcp-exports/

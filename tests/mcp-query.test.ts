@@ -533,3 +533,17 @@ test('attachment listing filters group messages, paginates, replays and invalida
   runtime.getFreshness = async () => ({ ...fresh, revision_start: 2, revision_end: 2, snapshot_id: 'changed' })
   await assert.rejects(() => listAttachments(runtime as any, { cursor }), { code: 'CURSOR_STALE' })
 })
+
+test('concurrent continuation requests advance the underlying iterator once', async () => {
+  const store = new CursorStore(), token = store.start({ tool: 'read_messages', offset: 0 }, 'v')
+  let calls = 0
+  const page = () => store.advance(token, 'v', async (state: { offset: number }) => {
+    calls++
+    await new Promise<void>(resolve => setImmediate(resolve))
+    return { state: { ...state, offset: state.offset + 1 }, value: state.offset, hasMore: true }
+  })
+  const [a,b] = await Promise.all([page(), page()])
+  assert.deepEqual(a,b)
+  assert.deepEqual(await page(), a)
+  assert.equal(calls, 1)
+})

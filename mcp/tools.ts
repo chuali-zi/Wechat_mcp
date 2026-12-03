@@ -1,5 +1,6 @@
 import { TOOL_DEFINITIONS, argumentSchema, type ToolData } from './contracts'
-import { attachCursorInvalidation, clearCursors, findChats, getChatOverview, getGroupMembers, getMessageContext, getStatus, listAttachments, readMessages, searchMessages } from './query'
+import { attachCursorInvalidation, verifiedFreshness, clearCursors, findChats, getChatOverview, getGroupMembers, getMessageContext, getStatus, listAttachments, readMessages, searchMessages } from './query'
+import { exportDirectory, referencesFile } from './prepared/outputs'
 import type { McpRuntime } from './runtime'
 import { personId } from '../shared/chat/ids'
 import { exportMessages, type ExportProgress } from './export'
@@ -28,7 +29,7 @@ export function validate(value: any, schema: any, path = 'arguments'): string | 
   if (type === 'object') {
     if (!validObject(value)) return `${path} 必须是对象。`
     for (const key of schema.required || []) if (!(key in value)) return `${path}.${key} 为必填项。`
-    if (schema.additionalProperties === false) for (const key of Object.keys(value)) if (!(key in (schema.properties || {}))) return `${path}.${key} 不受支持。`
+    if (schema.additionalProperties === false) for (const key of Object.keys(value)) if (!(key in (schema.properties || {}))) return `${path} 含不支持的参数。`
     for (const [key, child] of Object.entries(schema.properties || {})) if (key in value) { const error = validate(value[key], child, `${path}.${key}`); if (error) return error }
   } else if (type === 'array') {
     if (!Array.isArray(value)) return `${path} 必须是数组。`
@@ -37,6 +38,7 @@ export function validate(value: any, schema: any, path = 'arguments'): string | 
     for (let i = 0; i < value.length; i++) { const error = validate(value[i], schema.items, `${path}[${i}]`); if (error) return error }
   } else if (type === 'string') {
     if (typeof value !== 'string') return `${path} 必须是字符串。`
+    if (schema.maxLength != null && value.length > schema.maxLength) return `${path} 太长。`
     if (schema.minLength != null && value.length < schema.minLength) return `${path} 不能为空。`
     if (schema.format === 'date-time' && !/^\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:\d\d)$/.test(value)) return `${path} 必须是带 UTC offset 的 RFC3339 时间。`
   } else if (type === 'integer') {
@@ -51,7 +53,7 @@ function failData(runtime: McpRuntime, error: any): ToolData {
     schema_version: '1', success: false, account: null, timezone: runtime.timezone,
     data: {}, coverage: null,
     freshness: { mode: 'unconnected', queried_at: new Date().toISOString(), connection_id: null, revision_start: null, revision_end: null, snapshot_id: null, captured_at: null, consistency: 'unknown' },
-    warnings: [], error: { code: error?.code || 'QUERY_FAILED', message: String(error?.message || error), retryable: !!error?.retryable, action: error?.action || '稍后重试。' },
+    warnings: [], error: { code: error?.code || 'QUERY_FAILED', message: error?.code && !/^(?:E[A-Z]+|ERR_.*)$/.test(error.code) ? String(error.message) : '请求失败，请检查参数、已准备的数据和输出目录。', retryable: !!error?.retryable, action: error?.action || '稍后重试。' },
   }
 }
 
@@ -61,7 +63,7 @@ export function createTools(runtime: McpRuntime): { call(name: string, args: unk
   const conversations = new ConversationTools(runtime)
   return {
     async call(name, args, signal, onProgress) {
-      if (!definitions.has(name)) return result(failData(runtime, Object.assign(new Error(`未知工具：${name}`), { code: 'UNKNOWN_TOOL' })))
+      if (!definitions.has(name)) return result(failData(runtime, Object.assign(new Error('未知工具。'), { code: 'UNKNOWN_TOOL' })))
       if (!validObject(args)) return result(failData(runtime, Object.assign(new Error('工具参数必须是 JSON 对象。'), { code: 'INVALID_ARGUMENT' })))
       const schemaError = validate(args, argumentSchema(definitions.get(name)!.inputSchema, args))
       if (schemaError) return result(failData(runtime, Object.assign(new Error(schemaError), { code: 'INVALID_ARGUMENT' })))
@@ -77,12 +79,16 @@ export function createTools(runtime: McpRuntime): { call(name: string, args: unk
           case 'search_messages': data = await searchMessages(runtime, args, signal); break
           case 'get_message_context': data = await getMessageContext(runtime, args, signal); break
           case 'read_conversation': data = await conversations.read(args, signal); break
-          case 'get_conversation_context': data = await conversations.context(args, signal); break
+          case 'get_conversation_context':
+            if (args.references_file) args.references_file = referencesFile(runtime.catalog, runtime.exportRoot, args.references_file)
+            data = await conversations.context(args, signal); break
           case 'export_messages':
           case 'export_conversation': {
+            const root = exportDirectory(runtime.catalog, runtime.exportRoot, args.output_dir)
+            const exportArgs = { ...args, output_dir: root }
             data = name === 'export_conversation'
-              ? await conversations.export(args, runtime.options.userData, signal, onProgress)
-              : await exportMessages(runtime, args, runtime.options.userData, signal, onProgress)
+              ? await conversations.export(exportArgs, runtime.options.stateDir, signal, onProgress)
+              : await exportMessages(runtime, exportArgs, runtime.options.stateDir, signal, onProgress)
             const files = data.data.files as Record<string, { uri: string; mime_type: string; bytes: number }> | undefined
             return result(data, Object.entries(files || {}).map(([name, file]) => ({
               type: 'resource_link', uri: file.uri, name, mimeType: file.mime_type, size: file.bytes,
@@ -94,19 +100,20 @@ export function createTools(runtime: McpRuntime): { call(name: string, args: unk
             const media = await import('./media')
             if (name === 'get_attachment' && !args.attachment_id.startsWith('att:')) throw Object.assign(new Error('Invalid attachment ID'), { code: 'INVALID_ARGUMENT' })
             const messageId = name === 'get_attachment' ? args.attachment_id.slice(4) : args.message_id
+            const start = await runtime.getFreshness(signal)
             const output = await media.readMedia(runtime, messageId, name === 'get_attachment' ? { representation: 'file', quality: args.quality } : args, signal)
             if (name === 'get_attachment' && args.inline_image && output.data.kind === 'image' && output.data.availability === 'available') {
               const inline = await media.readMedia(runtime, messageId, { representation: 'image', quality: args.quality }, signal)
               output.content = inline.content
               if (!inline.content) output.data.inline_availability = inline.data.availability
             }
-            const [connection, freshness] = await Promise.all([runtime.ensureConnected(signal), runtime.getFreshness(signal)])
+            const [connection, freshness] = await Promise.all([runtime.ensureConnected(signal), verifiedFreshness(runtime, start, signal)])
             const mediaData: ToolData = { schema_version: '1', success: true,
               account: { id: connection.accountScope, self_id: personId(connection.accountScope, connection.accountId) }, timezone: runtime.timezone,
-              data: output.data, coverage: null, freshness, warnings: [], error: null }
+              data: output.data, coverage: null, freshness, warnings: runtime.warnings?.() || [], error: null }
             return result(mediaData, output.content || [])
           }
-          default: return result(failData(runtime, Object.assign(new Error(`未知工具：${name}`), { code: 'UNKNOWN_TOOL' })))
+          default: return result(failData(runtime, Object.assign(new Error('未知工具。'), { code: 'UNKNOWN_TOOL' })))
         }
         return result(data)
       }

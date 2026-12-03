@@ -1,14 +1,22 @@
-const { build } = require('esbuild');
-const fs = require('node:fs');
-const path = require('node:path');
-const { spawnSync } = require('node:child_process');
-const root = path.resolve(__dirname, '..');
-(async () => {
-  const tests = fs.readdirSync(path.join(root, 'tests')).filter(name => /^mcp-.*\.test\.ts$/.test(name));
-  if (!tests.length) throw new Error('No MCP tests found.');
-  const out = path.join(root, 'build/mcp-tests');
-  fs.mkdirSync(out, { recursive: true });
-  await build({ entryPoints: tests.map(name => path.join(root, 'tests', name)), outdir: out, outExtension: { '.js': '.cjs' }, bundle: true, platform: 'node', format: 'cjs', target: 'node22', external: ['sharp', 'heic-decode', 'ffmpeg-static', 'esbuild'] });
-  const result = spawnSync(process.execPath, ['--test', ...tests.map(name => path.join(out, name.replace(/\.ts$/, '.cjs')))], { cwd: root, stdio: 'inherit' });
-  process.exitCode = result.status ?? 1;
-})().catch(error => { process.stderr.write(error.message + '\n'); process.exitCode = 1; });
+const { build } = require('esbuild')
+const { readdirSync } = require('node:fs')
+const { join, resolve } = require('node:path')
+const { spawnSync } = require('node:child_process')
+
+async function main() {
+  const root = resolve(__dirname, '..')
+  const selected = process.argv[2]
+  const tests = readdirSync(join(root, 'tests')).filter(name =>
+    /\.test\.(?:ts|mjs)$/.test(name) && (!selected || name.includes(selected)))
+  if (!tests.length) throw new Error('No matching tests')
+  const outdir = join(root, 'build', 'mcp-tests')
+  const ts = tests.filter(name => name.endsWith('.ts'))
+  if (ts.length) await build({
+    entryPoints: ts.map(name => join(root, 'tests', name)), outdir, outExtension: { '.js': '.cjs' },
+    bundle: true, platform: 'node', format: 'cjs', target: 'node24', packages: 'external',
+  })
+  const files = tests.map(name => name.endsWith('.ts') ? join(outdir, name.replace(/\.ts$/, '.cjs')) : join(root, 'tests', name))
+  const run = spawnSync(process.execPath, ['--test', ...files], { cwd: root, stdio: 'inherit' })
+  process.exitCode = run.status ?? 1
+}
+main().catch(error => { process.stderr.write(error.message + '\n'); process.exitCode = 1 })

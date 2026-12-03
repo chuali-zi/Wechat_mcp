@@ -31,7 +31,7 @@ export async function exportMessages(
     const names = await hydrateNames(runtime, conn, [], args.chat_ids, signal)
     const root = resolve(args.output_dir || join(userData, 'mcp-exports'))
     await mkdir(root, { recursive: true })
-    const directory = await mkdtemp(join(root, 'weflow-'))
+    const directory = await mkdtemp(join(root, 'wechat-'))
     const paths = {
       jsonl: join(directory, presentation?.filenames.jsonl || 'messages.jsonl'), transcript: join(directory, presentation?.filenames.transcript || 'transcript.txt'), manifest: join(directory, 'manifest.json'),
       ...(presentation && { references: join(directory, 'references.jsonl') }),
@@ -53,7 +53,7 @@ export async function exportMessages(
       jsonl = await open(paths.jsonl, 'wx')
       transcript = await open(paths.transcript, 'wx')
       if (paths.references) references = await open(paths.references, 'wx')
-      await transcript.writeFile(presentation?.header || `WeFlow 聊天原文\n消息时间：UTC RFC3339\n请求范围：${JSON.stringify(latest.coverage?.requested_scope)}\n参与者和完整消息字段见 manifest.json / messages.jsonl。\n\n`, 'utf8')
+      await transcript.writeFile(presentation?.header || `微信聊天原文\n消息时间：UTC RFC3339\n请求范围：${JSON.stringify(latest.coverage?.requested_scope)}\n参与者和完整消息字段见 manifest.json / messages.jsonl。\n\n`, 'utf8')
       await writeFile(paths.manifest, JSON.stringify(manifest(), null, 2) + '\n', 'utf8')
       while (!next.done) {
         if (signal?.aborted) throw Object.assign(new Error('导出已取消。'), { code: 'CANCELLED' })
@@ -89,7 +89,7 @@ export async function exportMessages(
     } catch (caught: any) {
       status = signal?.aborted || caught?.code === 'CANCELLED' ? 'cancelled' : 'failed'
       error = {
-        code: caught?.code || 'EXPORT_FAILED', message: String(caught?.message || caught), retryable: false,
+        code: caught?.code || 'EXPORT_FAILED', message: '导出未完成，检查取消状态、快照版本和输出权限。', retryable: false,
         action: '已写入文件保留在 output_dir；manifest 标明未完成。需要完整范围时重新导出。',
       }
     } finally {

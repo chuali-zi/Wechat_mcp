@@ -1,176 +1,107 @@
-import { liveTimeoutMs } from '../shared/liveTimeout'
-import { existsSync, readFileSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { createHash } from 'node:crypto'
 import { homedir } from 'node:os'
-import { LocalBackendClient } from './lib/localBackendClient'
-import { isProfileLocked } from '../shared/profileLock'
+import { join, resolve } from 'node:path'
 import { accountScope, personId } from '../shared/chat/ids'
+import type { Freshness } from './contracts'
+import { Catalog } from './prepared/catalog'
+import { WechatReader } from './prepared/wechat'
 
-export type RuntimeOptions = { userData: string; dataDir?: string; mode?: 'live' | 'snapshot'; timezone?: string; resourcesPath?: string }
-export type Connection = { accountId: string; accountScope: string; dataDir: string; mode: 'live' | 'snapshot'; capturedAt?: string; snapshotId?: string }
-export type Freshness = { mode: 'live' | 'snapshot' | 'unconnected'; queried_at: string; connection_id: string | null; revision_start: number | null; revision_end: number | null; snapshot_id: string | null; captured_at: string | null; consistency: 'per_database' | 'fixed_snapshot' | 'unknown' }
-
-export function runtimeError(code: string, message: string, action?: string): Error & { code: string; action?: string; retryable: boolean } {
-  return Object.assign(new Error(message), { code, action, retryable: ['LIVE_READ_TIMEOUT', 'LIVE_BUSY', 'BACKEND_EXITED', 'BACKEND_STOPPED', 'BACKEND_PROTOCOL_ERROR', 'NOT_CONNECTED', 'SOURCE_REPLACED'].includes(code) })
+export type RuntimeOptions = { manifest?: string; stateDir: string; exportDir?: string; account?: string; timezone?: string }
+export function defaultStateDir(): string {
+  return process.platform === 'win32'
+    ? join(process.env.LOCALAPPDATA || homedir(), 'wechat-mcp')
+    : join(process.env.XDG_STATE_HOME || join(homedir(), '.local', 'state'), 'wechat-mcp')
 }
-export function defaultUserData(): string { return join(process.env.APPDATA || join(homedir(), 'AppData', 'Roaming'), 'WeFlow-full') }
-
+function failure(code: string, message: string) { return Object.assign(new Error(message), { code }) }
 export class McpRuntime {
   readonly timezone: string
-  readonly options: RuntimeOptions
-  readonly resourcesPath: string
-  private backend: LocalBackendClient
-  private connection: Connection | null = null
-  private connecting: Promise<Connection> | null = null
-  private revision: number | null = null
-  private connectionId: string | null = null
+  readonly catalog: Catalog
+  readonly accountId: string
+  readonly exportRoot: string
+  private reader: WechatReader
+  private signature = ''
+  private sourceWarnings: Array<Record<string, unknown>> = []
+  private revision = 0
   private listeners = new Set<() => void>()
-  private queue: Promise<unknown> = Promise.resolve()
-  private requestId = 0
   private closed = false
-  private modeSource = 'default'
+  private ambiguous: boolean
 
-  constructor(options: RuntimeOptions) {
-    this.options = { ...options, userData: resolve(options.userData) }
-    this.resourcesPath = options.resourcesPath || resolve(__dirname, '..')
-    const timezone = options.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
-    try { new Intl.DateTimeFormat('en', { timeZone: timezone }).format(); this.timezone = timezone } catch { throw runtimeError('INVALID_TIMEZONE', '请输入有效的 IANA 时区。') }
-    this.backend = new LocalBackendClient(join(this.options.userData, 'backend'), this.resourcesPath, Boolean(process.env.WEFLOW_BACKEND_ROOT))
-    this.backend.onEvent(event => {
-      const payload = event.payload as Record<string, any> | undefined
-      if (!payload) return
-      if (event.type === 'connection-status' && payload.state === 'disconnected') {
-        this.connection = null
-        this.connectionId = null
-        this.revision = null
-        this.invalidate()
-        return
-      }
-      if (event.type === 'change' || (event.type === 'connection-status' && payload.connectionId !== this.connectionId)) this.invalidate()
-      if (typeof payload.revision === 'number') this.revision = payload.revision
-      if (typeof payload.connectionId === 'string') this.connectionId = payload.connectionId
-    })
+  constructor(readonly options: RuntimeOptions) {
+    this.timezone = options.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
+    new Intl.DateTimeFormat('en', { timeZone: this.timezone })
+    this.catalog = new Catalog(options.manifest)
+    const sources = this.catalog.list('wechat')
+    const accounts = new Set(sources.map(source => source.account).filter(Boolean))
+    this.ambiguous = accounts.size > 1 && (!options.account || sources.some(source => !source.account))
+    this.accountId = options.account || [...accounts][0] || 'prepared'
+    this.reader = new WechatReader(this.catalog, this.accountId)
+    this.exportRoot = resolve(options.exportDir || join(options.stateDir, 'exports'))
   }
 
-  private invalidate(): void { for (const listener of this.listeners) listener() }
-  onInvalidate(listener: () => void): () => void { this.listeners.add(listener); return () => this.listeners.delete(listener) }
-
-  private requireReady(status: Record<string, any>): void {
-    if (status?.state === 'ready' || status?.state === 'degraded') return
-    this.connection = null
-    this.connectionId = null
-    this.revision = null
-    this.invalidate()
-    if (status?.state === 'needs_key') {
-      throw runtimeError('KEY_NOT_FOUND', '在线数据所需密钥不完整，连接尚未就绪。', '保持微信登录，准备该账号的本地密钥后重试 get_status。')
-    }
-    throw runtimeError('NOT_CONNECTED', '本地数据连接尚未就绪。', '稍后重试 get_status；若仍失败，运行 weflow-mcp.cmd --ensure 并按返回状态修复。不要另外启动后台 MCP 进程。')
+  private check(signal?: AbortSignal) {
+    if (this.closed || signal?.aborted) throw failure('CANCELLED', '操作已取消。')
+    if (this.ambiguous) throw failure('ACCOUNT_REQUIRED', '请为每个微信源配置 account 并用 --account 选择其中一个。')
   }
-
-  checkProfile(): void {
-    const file = join(this.options.userData, 'WeFlow-config.json')
-    if (!existsSync(file)) {
-      this.invalidate(); this.connection = null; this.backend.dispose()
-      throw runtimeError('PROFILE_NOT_PREPARED', '此配置尚未准备。', '准备兼容的本地账号配置和密钥。')
-    }
-    let value: Record<string, unknown>
-    try {
-      value = JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, ''))
-      if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error()
-    } catch { this.invalidate(); this.connection = null; this.backend.dispose(); throw runtimeError('PROFILE_CONFIG_INVALID', 'WeFlow 配置格式无效，请先修复配置。') }
-    if (isProfileLocked(value)) {
-      this.invalidate(); this.connection = null; this.backend.dispose()
-      throw runtimeError('PROFILE_LOCKED', '此配置启用了应用锁，独立 MCP 无法继承 GUI 解锁状态。', '使用已准备的独立配置，或在 WeFlow 设置中关闭应用锁。')
-    }
+  onInvalidate(listener: () => void) {
+    this.listeners.add(listener)
+    return () => { this.listeners.delete(listener) }
   }
-
-  async call<T = any>(method: string, payload: Record<string, any> = {}, signal?: AbortSignal, timeoutMs = liveTimeoutMs()): Promise<T> {
-    const run = async () => {
-      if (this.closed) throw runtimeError('CANCELLED', 'MCP 服务已关闭。')
-      if (signal?.aborted) throw runtimeError('CANCELLED', '操作已取消。')
-      this.checkProfile()
-      const result = await this.backend.call<any>(method, { ...payload, timeoutMs }, undefined, ++this.requestId, { timeoutMs: timeoutMs + 2000, signal })
-      this.checkProfile()
-      if (result?.success === false) {
-        if (result.code === 'LIVE_READ_TIMEOUT') this.backend.dispose()
-        if (result.code === 'NOT_CONNECTED' || result.code === 'LIVE_READ_TIMEOUT') {
-          this.connection = null
-          this.invalidate()
-        }
-        throw runtimeError(String(result.code || 'BACKEND_ERROR'), String(result.error || '本地读取失败。').replace(/[a-f\d]{64}/gi, '[已隐藏]'), typeof result.action === 'string' ? result.action : undefined)
-      }
-      return result as T
-    }
-    const pending = this.queue.then(run, run)
-    this.queue = pending.catch(() => undefined)
-    return pending
+  async call<T = any>(method: string, payload: Record<string, any> = {}, signal?: AbortSignal): Promise<T> {
+    this.check(signal)
+    return this.reader.call(method, payload) as T
   }
-
-  async ensureConnected(signal?: AbortSignal): Promise<Connection> {
-    this.checkProfile()
-    if (this.connection) return this.connection
-    if (this.connecting) return this.connecting
-    this.connecting = (async () => {
-      const selection = await this.call<any>('getPreparedSelection', { ...(this.options.dataDir ? { dataDir: this.options.dataDir } : {}) }, signal)
-      const mode = this.options.mode || selection.savedMode || 'live'
-      this.modeSource = this.options.mode ? 'argument' : selection.savedMode ? 'saved' : 'default'
-      const opened = await this.call<any>('openPreparedData', { accountDir: selection.dataDir, mode }, signal)
-      const owner = String(opened.accountId || selection.accountId || '')
-      if (!owner || !selection.dataDir) throw runtimeError('ACCOUNT_REQUIRED', '无法确定已准备的微信账号。')
-      const connection: Connection = { accountId: owner, accountScope: accountScope(owner), dataDir: selection.dataDir, mode, capturedAt: opened.capturedAt, snapshotId: opened.snapshotId }
-      const status = await this.call<any>('getConnectionStatus', {}, signal)
-      this.requireReady(status)
-      this.connection = connection
-      this.connectionId = status.connectionId || null
-      this.revision = typeof status.revision === 'number' ? status.revision : null
-      return connection
-    })()
-    try { return await this.connecting } catch (error) { this.connection = null; throw error } finally { this.connecting = null }
+  async ensureConnected(signal?: AbortSignal) {
+    this.check(signal)
+    const status = this.reader.status()
+    if (!status.usable) throw failure('SOURCE_NOT_READY', '请提供受支持的已准备微信 SQLite 文件，并用 inspect_schema 检查表结构。')
+    return { accountId: this.accountId, accountScope: accountScope(this.accountId), dataDir: '', mode: 'snapshot' as const }
   }
-
   async getFreshness(signal?: AbortSignal): Promise<Freshness> {
-    let connection = await this.ensureConnected(signal)
-    let status = await this.call<any>('getConnectionStatus', {}, signal)
-    if (status?.state === 'disconnected') {
-      this.connection = null
-      this.invalidate()
-      connection = await this.ensureConnected(signal)
-      status = await this.call<any>('getConnectionStatus', {}, signal)
+    this.check(signal)
+    const versions = this.catalog.list('wechat').filter(source => !source.account || source.account === this.accountId).map(source => {
+      try { return [source.id, this.catalog.revision(source.id)] }
+      catch { return [source.id, null] }
+    })
+    const signature = createHash('sha256').update(JSON.stringify(versions)).digest('hex').slice(0, 24)
+    if (this.signature !== signature) {
+      const status = this.reader.status()
+      const absent = [!status.hasContacts && 'contacts', !status.hasSessions && 'sessions', !status.messageShards && 'messages'].filter(Boolean)
+      this.sourceWarnings = status.partial ? [{ code: 'PARTIAL_SOURCES', unavailable_sources: status.unavailable,
+        missing_profiles: absent, message: '覆盖范围限于可读且已识别的清单数据。' }] : []
+      this.signature = signature
+      this.revision++
+      for (const listener of this.listeners) listener()
     }
-    this.requireReady(status)
-    const revision = typeof status.revision === 'number' ? status.revision : null
-    const connectionId = status.connectionId || null
-    if (this.connectionId !== connectionId || this.revision !== revision) this.invalidate()
-    this.connectionId = connectionId; this.revision = revision
-    return { mode: connection.mode, queried_at: new Date().toISOString(), connection_id: connectionId, revision_start: revision, revision_end: revision, snapshot_id: connection.snapshotId || null, captured_at: connection.capturedAt || null, consistency: connection.mode === 'live' ? 'per_database' : 'fixed_snapshot' }
+    return { mode: 'snapshot', queried_at: new Date().toISOString(), connection_id: signature, revision_start: this.revision,
+      revision_end: this.revision, snapshot_id: signature, captured_at: null, consistency: 'per_database' }
   }
-
-  async getStatus(signal?: AbortSignal): Promise<Record<string, any>> {
+  warnings() { return this.sourceWarnings }
+  async getStatus(signal?: AbortSignal) {
     try {
-      const connection = await this.ensureConnected(signal)
+      const conn = await this.ensureConnected(signal)
       const freshness = await this.getFreshness(signal)
-      const state = await this.call<any>('getConnectionStatus', {}, signal)
-      this.requireReady(state)
-      const groups = await this.call<any>('getGroupMemberCapabilities', {}, signal)
-      return { schema_version: '1', success: true, account: { id: connection.accountScope, self_id: personId(connection.accountScope, connection.accountId) }, timezone: this.timezone,
-        data: { state: state.state, configured_account: connection.accountScope, self: personId(connection.accountScope, connection.accountId), mode_selection_source: this.modeSource,
-          capabilities: { text: true, quotes: true, compact_messages: true, message_export: 'local_files', local_images: 'on_demand', live: connection.mode === 'live', complete_group_members: groups.complete_group_members === true, voice_transcription: false, ocr: false }, recovery_actions: [] },
-        coverage: null, freshness, warnings: [], error: null }
-    } catch (caught) {
-      const error = caught as Error & { code?: string; action?: string; retryable?: boolean }
-      const action = error.action || '检查本机账号准备与配置；修复后重试 get_status。'
-      return { schema_version: '1', success: false, account: null, timezone: this.timezone, data: { state: 'unconnected', recovery_actions: [action] }, coverage: null,
-        freshness: { mode: 'unconnected', queried_at: new Date().toISOString(), connection_id: null, revision_start: null, revision_end: null, snapshot_id: null, captured_at: null, consistency: 'unknown' }, warnings: [],
-        error: { code: error.code || 'BACKEND_ERROR', message: error.message, retryable: !!error.retryable, action } }
+      const groups = await this.call('getGroupMemberCapabilities', {}, signal)
+      const status = this.reader.status()
+      const self = personId(conn.accountScope, conn.accountId)
+      return { schema_version: '1', success: true, account: { id: conn.accountScope, self_id: self }, timezone: this.timezone,
+        data: { state: status.partial ? 'degraded' : 'ready', configured_account: conn.accountScope, self, mode_selection_source: 'manifest',
+          capabilities: { text: status.messageShards > 0, quotes: status.messageShards > 0, compact_messages: true, message_export: 'local_files', local_images: 'prepared_blobs', live: false,
+            complete_group_members: groups.complete_group_members === true, voice_transcription: false, ocr: false }, recovery_actions: [] },
+        coverage: null, freshness, warnings: this.warnings(), error: null }
+    } catch (error: any) {
+      const action = '检查 --manifest 和 --account，调用 list_sources 查看已授权源的状态。'
+      return { schema_version: '1', success: false, account: null, timezone: this.timezone,
+        data: { state: 'unconnected', recovery_actions: [action] }, coverage: null, warnings: [],
+        freshness: { mode: 'unconnected', queried_at: new Date().toISOString(), connection_id: null, revision_start: null,
+          revision_end: null, snapshot_id: null, captured_at: null, consistency: 'unknown' },
+        error: { code: error?.code || 'SOURCE_UNAVAILABLE', message: '微信数据尚未就绪。', retryable: false, action } }
     }
   }
-
-  async close(): Promise<void> {
+  async close() {
     if (this.closed) return
     this.closed = true
-    this.backend.cancel(this.requestId)
-    this.invalidate(); this.listeners.clear()
-    this.backend.dispose()
-    this.connection = null
+    this.reader.close()
+    this.catalog.close()
+    this.listeners.clear()
   }
 }

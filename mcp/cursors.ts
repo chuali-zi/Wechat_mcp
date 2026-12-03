@@ -8,6 +8,7 @@ export class CursorStore {
   private readonly entries = new Map<string, Entry<unknown>>()
   private readonly pages = new Map<string, { value: unknown; next: string | null; queryId: string; version: string; tool?: string; touched: number }>()
   private readonly queries = new Map<string, Query>()
+  private readonly pending = new Map<string, { version: string; task: Promise<{ value: unknown; next: string | null }> }>()
   private readonly staleTokens = new Map<string, number>()
   constructor(private readonly ttlMs = 10 * 60_000, private readonly maxTokens = 128, private readonly maxQueries = 32, private readonly maxBytes = 16 * 1024 * 1024) {}
 
@@ -21,6 +22,17 @@ export class CursorStore {
   }
 
   async advance<S, R>(token: string, version: string, work: (state: S) => Promise<{ value: R; state: S; hasMore: boolean }>): Promise<{ value: R; next: string | null }> {
+    const pending = this.pending.get(token)
+    if (pending) {
+      if (pending.version !== version) throw cursorError('CURSOR_STALE', '数据版本已变化，请重读原范围。')
+      return await pending.task as { value: R; next: string | null }
+    }
+    const task = this.readPage(token, version, work)
+    this.pending.set(token, { version, task })
+    try { return await task } finally { this.pending.delete(token) }
+  }
+
+  private async readPage<S, R>(token: string, version: string, work: (state: S) => Promise<{ value: R; state: S; hasMore: boolean }>) {
     this.prune()
     if (this.staleTokens.has(token)) throw cursorError('CURSOR_STALE', '数据版本已变化，请重读原范围。')
     const replay = this.pages.get(token)

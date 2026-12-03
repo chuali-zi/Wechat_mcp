@@ -7,19 +7,7 @@ export type DecodedMessage = {
   parsedContent: string; rawContent: string; content: string; _db_path?: string
 }
 
-/**
- * apiMessageMapping —— HTTP API 非媒体消息的「行 -> Message」纯函数映射管线。
- *
- * 这是 chatService.mapRowsToMessagesLiteForApi 及其完整调用闭包（约 23 个纯辅助函数）的
- * 忠实拷贝，去掉了对 `this` / configService / wcdbService / 原生层的依赖，唯一外部输入是
- * 调用方传入的 `myAccountId`。目的是让这套 CPU 密集（hex/zstd 解压、字符清洗、key 构造）的解码
- * 映射可以脱离主进程，运行在 worker 线程（见 apiMessageWorker.ts / apiMessageMapperPool.ts），
- * 从而既不卡住 WeFlow 本体，又能多线程并行提速。
- *
- * 重要：这里的逻辑必须与 chatService 中对应的私有方法保持一致。两边都是「逐行独立、无跨行状态」
- * 的纯映射，因此分片/并行处理与一次性处理输出完全一致。若将来修改了 chatService 的任何解码/
- * 映射细节，请同步修改本文件（反之亦然）。
- */
+/** Row mapping derived from WeFlow chatService.mapRowsToMessagesLiteForApi. */
 
 function encodeMessageKeySegment(value: unknown): string {
   const normalized = String(value ?? '').trim()
@@ -463,9 +451,7 @@ function decodeBinaryContent(data: Buffer, fallbackValue?: string): string {
         try {
           const decompressed = fzstd.decompress(data)
           return Buffer.from(decompressed).toString('utf-8')
-        } catch (e) {
-          console.error('zstd 解压失败:', e)
-        }
+        } catch { /* legacy encoded input can fall back to the original text */ }
       }
     }
 
@@ -549,7 +535,9 @@ export function mapRowsToMessagesLite(rows: Record<string, any>[], myAccountIdRa
     const localId = getRowInt(row, ['local_id'], 0)
     const serverIdRaw = normalizeUnsignedIntegerToken(row.server_id)
     const serverId = getRowInt(row, ['server_id'], 0)
-    const content = decodeMessageContent(row.message_content, row.compress_content)
+    // The prepared reader already validated and decompressed these bytes. Literal words, hashes
+    // and base64-looking text must survive this second stage unchanged.
+    const content = row._prepared_text === true ? String(row.message_content) : decodeMessageContent(row.message_content, row.compress_content)
 
     const isSendRaw = row.computed_is_send ?? row.is_send
     const parsedRawIsSend = isSendRaw === null || isSendRaw === undefined

@@ -1,7 +1,7 @@
 {
-  "name": "wechat-qq-local-mcp",
-  "version": "5.0.0",
-  "description": "Local read-only WeChat and QQ MCP server",
+  "name": "wechat-mcp",
+  "version": "2.0.0",
+  "description": "Local stdio MCP for explicitly prepared WeChat and QQ SQLite snapshots",
   "license": "CC-BY-NC-SA-4.0",
   "author": {
     "name": "cc",
@@ -9,29 +9,35 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/chuali-zi/Weflow_full.git"
+    "url": "https://github.com/chuali-zi/Wechat_mcp.git"
   },
   "scripts": {
     "build:mcp": "npm run typecheck:mcp && node scripts/build-mcp.cjs",
     "typecheck": "npm run typecheck:mcp",
     "typecheck:mcp": "tsc --noEmit -p tsconfig.mcp.json",
-    "test:mcp": "node scripts/test-mcp.cjs",
-    "test:qq": "node scripts/test-qq.cjs",
-    "fuzz:mcp": "npm run build:mcp && node scripts/fuzz-mcp.cjs",
-    "check:mcp": "node scripts/check-mcp.cjs"
+    "test": "npm run build:mcp && node scripts/test-mcp.cjs",
+    "test:mcp": "npm test",
+    "test:qq": "npm run build:mcp && node scripts/test-mcp.cjs qq",
+    "check:mcp": "node build/mcp/server.cjs --check",
+    "package:portable": "node scripts/package-portable.mjs",
+    "bench": "node scripts/bench-prepared.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.0",
-    "ffmpeg-static": "^5.3.0",
     "heic-decode": "^2.1.0",
     "sharp": "^0.35.5",
     "smol-toml": "^1.9.1"
   },
   "devDependencies": {
-    "@types/node": "^22.0.0",
+    "@types/node": "^24.0.0",
     "esbuild": "^0.28.1",
     "fzstd": "^0.1.1",
-    "typescript": "^6.0.3",
-    "vite": "^8.3.5"
-  }
+    "typescript": "^6.0.3"
+  },
+  "engines": {
+    "node": ">=24.16.0 <25"
+  },
+  "contributors": [
+    "chuali"
+  ]
 }

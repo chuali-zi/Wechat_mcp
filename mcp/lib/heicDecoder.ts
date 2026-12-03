@@ -1,4 +1,3 @@
-import { existsSync } from 'fs'
 import { join } from 'path'
 import { Worker } from 'worker_threads'
 
@@ -13,11 +12,8 @@ export function isHeic(data: Buffer): boolean {
 }
 
 // HEIC decoding is CPU intensive; keep it outside the server thread.
-export function heicToJpeg(data: Buffer, options: { workerPath?: string; signal?: AbortSignal } = {}): Promise<Buffer> {
-  const workerPath = [options.workerPath, process.env.WEFLOW_MCP_ASSETS ? join(process.env.WEFLOW_MCP_ASSETS, 'heicDecodeWorker.cjs') : undefined,
-    join(__dirname, 'heicDecodeWorker.cjs')]
-    .find((path): path is string => typeof path === 'string' && existsSync(path))
-  if (!workerPath) return Promise.reject(new Error('HEIC 图片转换组件缺失，请重新构建 MCP。'))
+export function heicToJpeg(data: Buffer, options: { signal?: AbortSignal } = {}): Promise<Buffer> {
+  const workerPath = join(__dirname, 'heicDecodeWorker.cjs')
   return new Promise((resolve, reject) => {
     const worker = new Worker(workerPath, { workerData: data })
     let settled = false

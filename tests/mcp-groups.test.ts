@@ -103,7 +103,7 @@ test('group metadata, person filters and explicit creation evidence', async () =
       { username: 'a@chatroom', first_timestamp: 100, last_timestamp: 300 },
       { username: 'b@chatroom', first_timestamp: 200, last_timestamp: 300 },
     ] } as any
-    if (method === 'execQuery') return { success: true, rows: [{ username: 'a@chatroom', room_owner: 'wxid_quiet', create_time: 250, member_count: 3 }] } as any
+    if (method === 'getChatRooms') return { success: true, rows: [{ username: 'a@chatroom', room_owner: 'wxid_quiet', create_time: 250, member_count: 3 }] } as any
     if (method === 'getChatCreationEvidence') return { success: true, entries: { 'a@chatroom': { firstAt: 100 }, 'b@chatroom': { firstAt: 200, createdAt: 220 } }, remaining: 0 } as any
     if (method === 'getGroupMembers') return { success: true, members: payload.chatroomId === 'a@chatroom' ? [{ username: 'wxid_quiet' }] : [] } as any
     if (method === 'openMessageCursor') return { success: true, cursor: 42 } as any
@@ -131,7 +131,7 @@ test('default discovery skips evidence and incomplete evidence survives cursor p
       { username: 'a@chatroom' }, { username: 'b@chatroom' }, { username: 'c@chatroom' },
     ] } as any
     if (method === 'getSessions') return { sessions: [{ username: 'a@chatroom', last_timestamp: 300 }] } as any
-    if (method === 'execQuery') return { rows: [{ username: 'a@chatroom', member_count: 4 }] } as any
+    if (method === 'getChatRooms') return { rows: [{ username: 'a@chatroom', member_count: 4 }] } as any
     if (method === 'getChatCreationEvidence') { evidenceCalls++; return { entries: { 'a@chatroom': { firstAt: 100 } }, remaining: 2 } as any }
     throw new Error('unexpected expensive call')
   }

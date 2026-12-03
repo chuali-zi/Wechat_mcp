@@ -192,7 +192,7 @@ export class ConversationTools {
     }
     return refs.map(ref => {
       const id = found.get(ref)
-      if (!id) throw invalid('REFERENCE_EXPIRED', `消息引用 ${ref} 不存在或已过期。`)
+      if (!id) throw invalid('REFERENCE_EXPIRED', '消息引用不存在或已过期。')
       return id
     })
   }
@@ -200,7 +200,7 @@ export class ConversationTools {
     const options = conversationOptions(args, this.runtime.timezone)
     const presentation: ExportPresentation = {
       filenames: { jsonl: 'conversation.jsonl', transcript: 'conversation.txt' },
-      header: `WeFlow 聊天原文\n时间显示：${options.timezone}\n清洗仅整理系统字段，正文不摘要、不抽样。导出范围和完成状态见 manifest.json；定位信息见 references.jsonl。\n\n`,
+      header: `微信聊天原文\n时间显示：${options.timezone}\n清洗仅整理系统字段，正文不摘要、不抽样。导出范围和完成状态见 manifest.json；定位信息见 references.jsonl。\n\n`,
       batch: (messages, names) => {
         const cleaned = messages.map(m => cleanConversationMessage(m, names, options))
         const ids = new Set(messages.flatMap(m => [m.id, ...(m.quote?.target_id ? [m.quote.target_id] : [])]))

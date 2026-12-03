@@ -1,0 +1,38 @@
+name: Portable MCP
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.23.0
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - run: npm run package:portable -- --out portable
+      - if: runner.os == 'Windows'
+        run: .\portable\wechat-mcp.cmd --help
+      - run: node scripts/smoke-portable.mjs portable
+      - if: runner.os == 'Windows'
+        run: tar.exe -acf wechat-mcp-windows-x64.zip -C portable .
+      - if: runner.os == 'Linux'
+        run: tar -czf wechat-mcp-linux-x64.tar.gz -C portable .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wechat-mcp-${{ runner.os }}-x64
+          path: |
+            wechat-mcp-*.zip
+            wechat-mcp-*.tar.gz
+          if-no-files-found: error

@@ -1,10 +1,28 @@
-import { checkMcpConnection } from '../shared/mcpConnectionCheck'
-import type { McpLaunchConfig } from '../shared/mcpSetup'
+import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
+import { tmpdir } from 'node:os'
 
-/** A short-lived, real stdio connection. No chat contents are printed. */
-export async function checkServer(config: McpLaunchConfig): Promise<Record<string, unknown>> {
-  const result = await checkMcpConnection(config)
-  return { ...result,
-    scope: '本次独立 stdio 检查；不代表其他 Agent 已有连接正常，也不会留下后台服务。',
-    ...(result.success ? { action: '在实际 MCP 客户端调用 get_status 确认其连接；连接已断开时，用客户端的重新连接功能恢复。' } : {}) }
+/** Self-test the shipped stdio command. Only counts and error codes leave this client. */
+export async function checkServer(config: { command: string; args: string[] }) {
+  const client = new Client({ name: 'wechat-mcp-check', version: '2.0.0' })
+  const transport = new StdioClientTransport({ ...config, cwd: tmpdir(), stderr: 'pipe' })
+  transport.stderr?.on('data', () => {})
+  const checks = { transport_connected: false, tools_listed: false, data_readable: false }
+  try {
+    const options = { timeout: 15000 }
+    await client.connect(transport, options)
+    checks.transport_connected = true
+    const { tools } = await client.listTools({}, options)
+    checks.tools_listed = ['get_status','qq_get_status','inspect_schema','write_copy_preview'].every(name => tools.some(tool => tool.name === name))
+    const call = async (name: string, args = {}) => (await client.callTool({ name, arguments: args }, undefined, options)).structuredContent as any
+    const inventory = await call('list_sources')
+    const sources = inventory?.data?.sources || []
+    const programs = new Set(sources.map((source: any) => source.platform))
+    const results: boolean[] = []
+    if (programs.has('wechat')) results.push((await call('find_chats', { limit: 1 }))?.success === true)
+    if (programs.has('qq')) results.push((await call('qq_get_status'))?.success === true)
+    checks.data_readable = results.length > 0 && results.every(Boolean) && sources.every((s: any) => s.status === 'recognized')
+    return { success: Object.values(checks).every(Boolean), checks, source_count: sources.length }
+  } catch { return { success: false, checks, error: { code: 'MCP_CONNECTION_FAILED' } } }
+  finally { await client.close().catch(() => {}); await transport.close().catch(() => {}) }
 }

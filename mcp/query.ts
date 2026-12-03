@@ -1,3 +1,4 @@
+import type { Catalog } from './prepared/catalog'
 import { CursorStore } from './cursors'
 import { chatId, decodeChatId, decodeMessageId, personId } from '../shared/chat/ids'
 import { normalizeMessage } from '../shared/chat/normalize'
@@ -7,11 +8,14 @@ import { READ_DEFAULT_LIMIT, READ_DEFAULT_MAX_CHARS, type Coverage, type Freshne
 import { compactMessage, compactMessageData } from './format'
 
 export type Runtime = {
+  catalog?: Catalog
+  accountId?: string
   timezone: string
   ensureConnected(signal?: AbortSignal): Promise<{ accountId: string; accountScope: string; dataDir: string; mode: 'live'|'snapshot'; capturedAt?: string|null; snapshotId?: string|null }>
   call(method: string, payload?: Record<string, unknown>, signal?: AbortSignal, timeoutMs?: number): Promise<any>
   getFreshness(signal?: AbortSignal): Promise<Freshness>
   getStatus(signal?: AbortSignal): Promise<any>
+  warnings?(): Array<Record<string, unknown>>
   onInvalidate?(listener: () => void): () => void
 }
 export type MessagePresentation = (data: ToolData, options: any) => ToolData
@@ -59,8 +63,16 @@ function makeCoverage(scope: Record<string, unknown>, chats: ScanChat[], returne
   const visibleProgress = chats.slice(0, 10).map(c => ({ chat_id: c.id, state: c.done && !c.pending.length ? 'complete' : c.cursor === null && c.scanned === 0 ? 'not_started' : 'scanning', scanned_count: c.scanned, ranges: c.ranges }))
   return { requested_scope: scope, progress: visibleProgress, progress_complete: chats.length <= visibleProgress.length, scope_progress: { selected_chats: chats.length, completed_chats: done, remaining_chats: chats.length - done }, scan_complete: complete, returned_count: returnedCount, has_more: !!next, next_cursor: next, truncated, omissions: [], unresolved_content: { by_type: unresolved.by_type, samples: unresolved.samples, samples_complete: unresolved.count <= unresolved.samples.length } }
 }
+function markUnidentified(coverage: Coverage, count: unknown) {
+  if (typeof count === 'number' && count > 0) {
+    coverage.scan_complete = false
+    coverage.omissions.push({ reason: 'unidentified_chat_tables', count })
+  }
+}
 function dataResult(runtime: Runtime, conn: Awaited<ReturnType<Runtime['ensureConnected']>>, freshness: Freshness, data: Record<string, unknown>, coverage: Coverage | null, returned: number, success = true, error: any = null): ToolData {
-  return { schema_version: '1', success, account: { id: conn.accountScope, self_id: personId(conn.accountScope, conn.accountId) }, timezone: runtime.timezone, data, coverage, freshness, warnings: [], error: error ? errorInfo(error) : null }
+  const warnings = [...(runtime.warnings?.() || [])]
+  if (coverage && warnings.length) coverage = { ...coverage, omissions: [...coverage.omissions, ...warnings] }
+  return { schema_version: '1', success, account: { id: conn.accountScope, self_id: personId(conn.accountScope, conn.accountId) }, timezone: runtime.timezone, data, coverage, freshness, warnings, error: error ? errorInfo(error) : null }
 }
 function fitContextOutput(messages: any[], state: any, maxChars: number, build: (items: any[], hasMore: boolean, truncated: boolean) => ToolData): ToolData {
   let truncated = false
@@ -93,7 +105,7 @@ function fitContextOutput(messages: any[], state: any, maxChars: number, build: 
   return output
 }
 function stamp(date: Date): string { return date.toISOString() }
-function timeRange(range: any, now: Date): { start: string; end: string; begin: number; finish: number } {
+export function timeRange(range: any, now: Date): { start: string; end: string; begin: number; finish: number } {
   const end = range ? strictTime(range.end) : now
   const start = range ? strictTime(range.start) : new Date(end.getTime() - 24 * 3600_000)
   if (start > end) throw fail('INVALID_RANGE', 'range.start 必须早于或等于 range.end。')
@@ -128,7 +140,7 @@ async function getRawBatch(runtime: Runtime, scan: ScanChat, state: ScanState, s
         afterPosition = [row.create_time ?? row.createTime, row.sort_seq ?? row.sortSeq ?? 0, row.local_id ?? row.localId ?? 0, row._relative_db ?? '']
       }
     }
-    const opened = await runtime.call('openMessageCursor', { sessionId: scan.sessionId, batchSize: state.filters.batchSize || 100, ascending: state.filters.direction !== 'desc', beginTimestamp: state.filters.begin, endTimestamp: state.filters.finish, ...(afterPosition ? { afterPosition } : {}) }, signal)
+    const opened = await runtime.call('openMessageCursor', { sessionId: scan.sessionId, batchSize: state.filters.batchSize || 100, ascending: state.filters.direction !== 'desc', boundedRange: true, beginTimestamp: state.filters.begin, endTimestamp: state.filters.finish, ...(afterPosition ? { afterPosition } : {}) }, signal)
     if (!opened?.success) throw fail('READ_FAILED', opened?.error || '无法打开消息游标。', true)
     scan.cursor = opened.cursor
   }
@@ -197,7 +209,7 @@ async function scanReplyRange(runtime: Runtime, conn: Awaited<ReturnType<Runtime
   for (const scan of state.replyScans || []) {
     while (!scan.done && Date.now() - started < 4200 && !signal?.aborted) {
       if (scan.cursor === null) {
-        const opened = await runtime.call('openMessageCursor', { sessionId: scan.sessionId, batchSize: 100, ascending: true, beginTimestamp: scan.begin, endTimestamp: scan.finish }, signal)
+        const opened = await runtime.call('openMessageCursor', { sessionId: scan.sessionId, batchSize: 100, ascending: true, boundedRange: true, beginTimestamp: scan.begin, endTimestamp: scan.finish }, signal)
         if (!opened?.success) throw fail('READ_FAILED', opened?.error || '无法打开回复范围游标。', true)
         scan.cursor = opened.cursor
       }
@@ -315,7 +327,7 @@ function fitSearchHits(messages: any[], terms: string[], fields: string[], maxCh
   return { emitted, sources, tail: [], truncated: false }
 }
 function versionKey(f: Freshness) { return `${f.mode}:${f.connection_id || f.snapshot_id || ''}:${f.revision_end ?? ''}:${f.captured_at || ''}` }
-async function verifiedFreshness(runtime: Runtime, start: Freshness, signal?: AbortSignal): Promise<Freshness> {
+export async function verifiedFreshness(runtime: Runtime, start: Freshness, signal?: AbortSignal): Promise<Freshness> {
   const end = await runtime.getFreshness(signal)
   if (versionKey(end) !== versionKey(start)) throw fail('CURSOR_STALE', '读取期间数据版本发生变化，请重读原范围。', false, '重读原范围并按稳定消息 ID 去重。')
   return { ...start, revision_end: end.revision_end }
@@ -394,17 +406,18 @@ export async function findChats(runtime: Runtime, args: any, signal?: AbortSigna
     const chats = filtered.map((x: any) => chatResult(x, conn.accountScope))
     const coverage = { requested_scope: tokenState.value.scope, progress: [], scope_progress: { selected_chats: tokenState.value.total, completed_chats: tokenState.value.total, remaining_chats: 0 }, scan_complete: !tokenState.value.evidenceRemaining, returned_count: chats.length, has_more: !!tokenState.next, next_cursor: tokenState.next, truncated: false, omissions: [], unresolved_content: { by_type: {}, samples: [], samples_complete: true } } as Coverage
     if (tokenState.value.evidenceRemaining) { coverage.omissions.push({ reason: 'creation_evidence_incomplete', count: tokenState.value.evidenceRemaining } as any); coverage.scope_progress = { selected_chats: tokenState.value.evidenceTotal, completed_chats: tokenState.value.evidenceTotal - tokenState.value.evidenceRemaining, remaining_chats: tokenState.value.evidenceRemaining } }
+    markUnidentified(coverage, tokenState.value.scope.unidentified_chat_tables)
     const result = dataResult(runtime, conn, tokenState.value.freshness, { chats }, coverage, chats.length)
     if (tokenState.value.evidenceRemaining) result.warnings.push({ code: 'CREATION_EVIDENCE_INCOMPLETE', message: '部分候选会话的创建证据尚未扫描，筛选和排序结果不完整。', count: tokenState.value.evidenceRemaining })
     return result
   }
-  const resp = await runtime.call('getContactsCompact', {}, signal)
+  const resp = await runtime.call('getContactsCompact', { includeObserved: true }, signal)
   const records = Array.isArray(resp?.contacts) ? resp.contacts : []
   const sessionResp = await runtime.call('getSessions', {}, signal)
   const sessions = Array.isArray(sessionResp?.sessions) ? sessionResp.sessions : []
   const recent = new Map(sessions.map((s: any) => [String(s.username), s]))
   const query = String(args.query || '').trim().normalize('NFC').toLocaleLowerCase('und')
-  const rooms = await runtime.call('execQuery', { kind: 'contact', path: null, sql: 'SELECT r.*, (SELECT COUNT(*) FROM chatroom_member m WHERE m.room_id = r.id) AS member_count FROM chat_room r' }, signal).catch(() => null)
+  const rooms = await runtime.call('getChatRooms', {}, signal).catch(() => null)
   const roomMap = new Map<string, any>((rooms?.rows || []).map((r: any) => [String(r.username || r.chatroom_id || r.chat_room_name || ''), r]))
   const contacts = new Map<string, any>(records.map((r: any) => [String(r.username || ''), r]))
   const matchPerson = (raw: string, q: string) => {
@@ -456,7 +469,7 @@ export async function findChats(runtime: Runtime, args: any, signal?: AbortSigna
   filtered = enriched.filter((x: any) => (!creatorQuery || (x.creator && matchPerson(x.creator, creatorQuery))) && (!createdSince || (x.createdAt || x.firstAt) >= createdSince)).sort((a: any,b: any) => (args.sort === 'created_at' ? (b.createdAt || b.firstAt)-(a.createdAt || a.firstAt) : Number(b.exact)-Number(a.exact) || b.activeAt-a.activeAt) || String(a.raw).localeCompare(String(b.raw)))
   limit = args.limit ?? 10
   const queryFreshness = await verifiedFreshness(runtime, fresh, signal)
-  const scope = xScope(args, conn.accountId)
+  const scope = { ...xScope(args, conn.accountId), ...(resp.unidentified > 0 && { unidentified_chat_tables: resp.unidentified }) }
   const initialState = { tool: 'find_chats', items: filtered, index: Math.min(limit, filtered.length), limit, scope, freshness: queryFreshness, evidenceRemaining, evidenceTotal: candidates.length }
   const initialToken = cursors.start(initialState, versionKey(fresh))
   const first = await cursors.advance<any, any>(initialToken, versionKey(fresh), async s => ({ state: s, hasMore: s.index < s.items.length, value: { items: s.items.slice(0, limit), index: limit, total: s.items.length, scope, freshness: queryFreshness, evidenceRemaining, evidenceTotal: candidates.length } }))
@@ -465,6 +478,7 @@ export async function findChats(runtime: Runtime, args: any, signal?: AbortSigna
   const next = first.next
   const coverage = { requested_scope: first.value.scope, progress: [], scope_progress: { selected_chats: first.value.total, completed_chats: first.value.total, remaining_chats: 0 }, scan_complete: !evidenceRemaining, returned_count: chats.length, has_more: !!next, next_cursor: next, truncated: false, omissions: [], unresolved_content: { by_type: {}, samples: [], samples_complete: true } } as Coverage
   if (evidenceRemaining) { coverage.omissions.push({ reason: 'creation_evidence_incomplete', count: evidenceRemaining } as any); coverage.scope_progress = { selected_chats: candidates.length, completed_chats: candidates.length - evidenceRemaining, remaining_chats: evidenceRemaining } }
+  markUnidentified(coverage, resp.unidentified)
   const result = dataResult(runtime, conn, first.value.freshness, { chats }, coverage, chats.length)
   if (evidenceRemaining) result.warnings.push({ code: 'CREATION_EVIDENCE_INCOMPLETE', message: '部分候选会话的创建证据尚未扫描，筛选和排序结果不完整。', count: evidenceRemaining })
   return result
@@ -493,7 +507,7 @@ async function scanTool(runtime: Runtime, tool: string, args: any, signal?: Abor
       range.begin = Math.ceil(anchorTime)
       filters.begin = range.begin
     }
-    const scope = args._globalSearch ? { kind: 'account_all', selected_chat_count: chats.length, range: { start: range.start, end: range.end }, filters } : { chat_ids: args.chat_ids, range: { start: range.start, end: range.end }, filters }
+    const scope = args._globalSearch ? { kind: 'account_all', selected_chat_count: chats.length, ...(args._unidentified > 0 && { unidentified_chat_tables: args._unidentified }), range: { start: range.start, end: range.end }, filters } : { chat_ids: args.chat_ids, range: { start: range.start, end: range.end }, filters }
     state = await createScans(runtime, conn, chats, tool, scope, range, filters)
     state.filters.limit = args.limit ?? (tool === 'search_messages' ? 20 : READ_DEFAULT_LIMIT)
     state.filters.maxChars = args.max_chars ?? (tool === 'search_messages' ? 12000 : READ_DEFAULT_MAX_CHARS)
@@ -513,8 +527,8 @@ async function scanTool(runtime: Runtime, tool: string, args: any, signal?: Abor
       const { resolveLocalAttachment } = await import('./media')
       for (const message of scanned.sources) {
         if (message.attachment && ['image', 'file'].includes(message.type)) {
-          const local = await resolveLocalAttachment(runtime, message, decodeMessageId(message.id, conn.accountScope).sessionId, conn.dataDir, signal)
-          Object.assign(message.attachment, { availability: local.filePath ? 'available' : 'not_downloaded', downloaded: !!local.filePath, variant: local.variant })
+          const local = await resolveLocalAttachment(runtime, message, signal)
+          Object.assign(message.attachment, { availability: local.available ? 'available' : 'not_downloaded', downloaded: local.available, variant: local.variant })
         }
       }
     }
@@ -528,6 +542,7 @@ async function scanTool(runtime: Runtime, tool: string, args: any, signal?: Abor
       const more = !scanned.done || s.pending.length > 0 || s.chats.some(c => c.pending.length > 0 || !c.done)
       const scope = s.scope
       const coverage = makeCoverage(scope, s.chats, messages.length, scanned.done, more ? 'A'.repeat(24) : null, truncated, sourceMessages, s.unresolvedContent)
+      markUnidentified(coverage, scope.unidentified_chat_tables)
       const displayed = messages
       const visibleIds = new Set(sourceMessages.flatMap((m: any) => [m.chat_id, m.sender_id, m.quote?.sender_id, ...(m.mentions?.person_ids || [])].filter(Boolean)))
       const chats = Object.fromEntries(Object.entries(hydrated.chats).filter(([id]) => visibleIds.has(id)))
@@ -618,7 +633,11 @@ export async function searchMessages(runtime: Runtime, args: any, signal?: Abort
   checkCursorArgs(args)
   if (args.cursor) return scanTool(runtime, 'search_messages', args, signal)
   if (!Array.isArray(args.query?.terms) || args.query.terms.length < 1 || args.query.terms.length > 8 || args.query.terms.some((t: any) => typeof t !== 'string' || !t.trim())) throw fail('INVALID_ARGUMENT', 'query.terms 必须包含 1 到 8 个非空字面词。')
-  if (!args.chat_ids) { const found = await runtime.call('getContactsCompact', {}, signal); const conn = await runtime.ensureConnected(signal); args = { ...args, _globalSearch: true, chat_ids: (found.contacts || []).filter((c: any) => c.local_type === 1 || c.local_type === 2).map((c: any) => chatId(conn.accountScope, c.username)) } }
+  if (!args.chat_ids) {
+    const found = await runtime.call('getContactsCompact', { includeObserved: true, observedOnly: true }, signal)
+    const conn = await runtime.ensureConnected(signal)
+    args = { ...args, _globalSearch: true, _unidentified: found.unidentified, chat_ids: (found.contacts || []).filter((c: any) => c.local_type === 1 || c.local_type === 2).map((c: any) => chatId(conn.accountScope, c.username)) }
+  }
   return scanTool(runtime, 'search_messages', args, signal)
 }
 
@@ -703,7 +722,7 @@ export async function getMessageContext(runtime: Runtime, args: any, signal?: Ab
         const chats = Object.fromEntries(Object.entries(state.chats || {}).filter(([id]) => visibleIds.has(id)))
         const people = Object.fromEntries(Object.entries(state.people || {}).filter(([id]) => visibleIds.has(id)))
         const data = dataResult(runtime, conn, state.freshness, { chats, people, messages: items, anchors: state.anchors, windows: state.windows, unresolved_quotes: unresolvedQuotes(items), replies: replyEdges, reply_search_scope: state.replyScope, reply_search_complete: state.replyComplete }, coverage, items.length)
-        data.warnings = state.warnings
+        data.warnings.push(...state.warnings)
         return present ? present(data, state.presentation) : data
       })
       state.replyOffset = (state.replyOffset || 0) + replyEdges.length
@@ -735,6 +754,7 @@ export async function getMessageContext(runtime: Runtime, args: any, signal?: Ab
         const around = await runtime.call('openMessageCursorAround', { sessionId, anchorLocator: locator, direction, batchSize: Math.max(1, Math.min(50, count + 1)) }, signal)
         if (!around?.success || around.cursor === undefined) throw fail('READ_FAILED', around?.error || '无法读取上下文邻居。', true)
         const batch = await runtime.call('fetchMessageBatch', { cursor: around.cursor }, signal)
+          .finally(() => runtime.call('closeMessageCursor', { cursor: around.cursor }, undefined).catch(() => undefined))
         if (!batch?.success) throw fail('READ_FAILED', batch?.error || '读取上下文邻居失败。', true)
         return (batch?.rows || []).map((row: any) => { const message = normalizeMessage(row, { accountId: conn.accountId, accountScope: conn.accountScope, sessionId }); rawById.set(message.id, String(mapRowsToMessagesLite([row], conn.accountId)[0]?.content ?? row.message_content ?? row.compress_content ?? '')); return message })
       }
@@ -770,7 +790,7 @@ export async function getMessageContext(runtime: Runtime, args: any, signal?: Ab
     const chats = Object.fromEntries(Object.entries(state.chats).filter(([id]) => visibleIds.has(id)))
     const people = Object.fromEntries(Object.entries(state.people).filter(([id]) => visibleIds.has(id)))
     const data = dataResult(runtime, conn, queryFreshness, { chats, people, messages: items, anchors, windows, unresolved_quotes: unresolvedQuotes(items), replies: replyEdges, reply_search_scope: state.replyScope, reply_search_complete: state.replyComplete }, coverage, items.length)
-    data.warnings = warnings
+    data.warnings.push(...warnings)
     return present ? present(data, args.presentation) : data
   })
   state.replyOffset = Math.min(state.replies.length, Math.max(1, Math.min(50, Math.floor(maxChars / 180))))
